@@ -19,6 +19,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/mysql"
 
 	"gocdc/internal/model"
+	"gocdc/internal/transform"
 )
 
 // startMySQL 启动一次性 MySQL 容器（root/test，库 gocdc_test）。
@@ -136,6 +137,10 @@ CREATE TABLE t_all (
 		if !c.Unsigned {
 			t.Fatal("id 应为 unsigned")
 		}
+		// 短列补值元数据（2026-11-28）：NOT NULL 无显式默认
+		if c.Nullable || c.HasDefault {
+			t.Fatalf("id 应为 NOT NULL 无默认: nullable=%v hasDefault=%v", c.Nullable, c.HasDefault)
+		}
 	})
 	assertCol("tenant", model.TypeVarchar, func(c *model.Column) {
 		if c.Charset != "utf8mb4" || c.Precision != 64 {
@@ -146,20 +151,36 @@ CREATE TABLE t_all (
 		if c.Precision != 65 || c.Scale != 30 {
 			t.Fatalf("amount precision=%d scale=%d", c.Precision, c.Scale)
 		}
+		// DEFAULT '0' → COLUMN_DEFAULT 裸字面量（2026-11-16 review 二轮-1 确证不带引号；
+		// MySQL 会按声明标度补零展开 decimal 默认值，65,30 → 1+30 位 0）
+		if c.Nullable || !c.HasDefault || c.Default != "0.000000000000000000000000000000" {
+			t.Fatalf("amount 默认值元数据: nullable=%v hasDefault=%v default=%q", c.Nullable, c.HasDefault, c.Default)
+		}
 	})
 	assertCol("flags", model.TypeBit, func(c *model.Column) {
 		if c.Precision != 12 {
 			t.Fatalf("bit 精度: %d", c.Precision)
+		}
+		// DEFAULT b'0' → 位串形态
+		if !c.HasDefault || c.Default != "b'0'" {
+			t.Fatalf("bit 默认值元数据: hasDefault=%v default=%q", c.HasDefault, c.Default)
 		}
 	})
 	assertCol("status", model.TypeEnum, func(c *model.Column) {
 		if len(c.EnumValues) != 3 || c.EnumValues[2] != "x'q" {
 			t.Fatalf("enum 取值（含引号转义）: %#v", c.EnumValues)
 		}
+		if !c.HasDefault || c.Default != "active" {
+			t.Fatalf("enum 默认值元数据: hasDefault=%v default=%q", c.HasDefault, c.Default)
+		}
 	})
 	assertCol("tags", model.TypeSet, func(c *model.Column) {
 		if len(c.SetValues) != 3 || c.SetValues[1] != "b" {
 			t.Fatalf("set 取值: %#v", c.SetValues)
+		}
+		// 可空无显式默认：Nullable=true、HasDefault=false（显式 DEFAULT NULL 同形态）
+		if !c.Nullable || c.HasDefault {
+			t.Fatalf("tags 应为可空无默认: nullable=%v hasDefault=%v", c.Nullable, c.HasDefault)
 		}
 	})
 	assertCol("ext", model.TypeJSON, nil)
@@ -182,16 +203,54 @@ CREATE TABLE t_all (
 	if meta2.Version != 2 || meta == meta2 {
 		t.Fatalf("Refresh 应 +1 换实例: %d", meta2.Version)
 	}
-	// DDL 加列后刷新可见
-	if _, err := db.ExecContext(ctx, `ALTER TABLE t_all ADD COLUMN extra_col int NULL`); err != nil {
+	// DDL 加列后刷新可见（含默认值元数据采集：函数默认 + 可空列）
+	if _, err := db.ExecContext(ctx, `ALTER TABLE t_all
+	  ADD COLUMN extra_col int NULL,
+	  ADD COLUMN alt_ts datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)`); err != nil {
 		t.Fatal(err)
 	}
 	meta3, err := m.Refresh(ctx, "gocdc_test", "t_all")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta3.Version != 3 || len(meta3.Columns) != 11 {
+	if meta3.Version != 3 || len(meta3.Columns) != 12 {
 		t.Fatalf("加列后刷新: version=%d cols=%d", meta3.Version, len(meta3.Columns))
+	}
+	if c, _ := meta3.ColumnByName("extra_col"); c == nil || !c.Nullable || c.HasDefault {
+		t.Fatalf("extra_col 应为可空无默认: %+v", c)
+	}
+	if c, _ := meta3.ColumnByName("alt_ts"); c == nil || c.Nullable || !c.HasDefault || c.Default != "CURRENT_TIMESTAMP(3)" {
+		t.Fatalf("alt_ts 默认值元数据: %+v", c)
+	}
+
+	// 短列补值联动（loader × transform，2026-11-28）：历史行像（2 列）× 新 schema
+	// （12 列）——列默认值优先，验证真库采集的默认值形态经 convertValue 收敛后
+	// 与源端 ALTER 后历史行读值一致（回拨重放窗口跨 ADD COLUMN 不再 1048）。
+	tr := transform.New(transform.Options{})
+	ev, err := tr.Row(transform.RowInput{
+		Meta:  meta3,
+		After: []any{uint64(7), "t7"}, // id（unsigned binlog 形态 uint64）, tenant
+		Type:  model.EventInsert,
+	})
+	if err != nil {
+		t.Fatalf("短行补值不应 fatal: %v", err)
+	}
+	if got := ev.After["amount"]; got != "0.000000000000000000000000000000" {
+		t.Fatalf("decimal 默认补值: %#v", got)
+	}
+	if got := ev.After["flags"]; got != uint64(0) {
+		t.Fatalf("bit 默认补值: %#v", got)
+	}
+	if got := ev.After["status"]; got != "active" {
+		t.Fatalf("enum 默认补值: %#v", got)
+	}
+	for _, c := range []string{"tags", "ext", "hit_at", "note", "secret", "extra_col"} {
+		if v := ev.After[c]; v != nil {
+			t.Fatalf("可空无默认列 %s 应为 nil: %#v", c, v)
+		}
+	}
+	if got := ev.After["alt_ts"]; got != "1970-01-01 00:00:00" { // Ts=0 → 事件 Ts 还原的确定性补值
+		t.Fatalf("CURRENT_TIMESTAMP 默认补值: %#v", got)
 	}
 	// 不存在的表
 	if _, err := m.Get(ctx, "gocdc_test", "ghost"); !errors.Is(err, ErrTableNotFound) {

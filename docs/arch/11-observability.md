@@ -12,7 +12,7 @@
 | `gocdc_events_out_total` | Counter | db, table, type, sink | 各 sink 成功投递数（全量 phase=snapshot 另计标签） |
 | `gocdc_events_failed_total` | Counter | sink, reason | sink 投递失败数（含重试耗尽） |
 | `gocdc_bytes_total` | Counter | sink | 下发字节量（容量规划） |
-| `gocdc_convert_errors_total` | Counter | db, table, column, action | 值转换异常数（§04-7 on_convert_error） |
+| `gocdc_convert_errors_total` | Counter | db, table, column, action | 值转换异常数（§04-7 on_convert_error）；action=策略名（null/zero/fail_event）或 zero_date（零日期）/default（短列补默认值，2026-11-28） |
 | `gocdc_message_oversize_total` | Counter | db, table, sink | 消息超限事件数（05 §7 预检） |
 
 ### 1.2 延迟

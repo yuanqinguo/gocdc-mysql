@@ -44,8 +44,9 @@ const (
 
 // Column 表列元数据（有序；TableMeta.Columns 的元素）。
 //
-// 字段为设计文档的权威集合外加实施必需的 Unsigned/Precision/Scale/SetValues
-// （列名清单为「至少包含」语义，扩展已在 docs/PROGRESS.md 登记）。
+// 字段为设计文档的权威集合外加实施必需的 Unsigned/Precision/Scale/SetValues/
+// Nullable/HasDefault/Default（列名清单为「至少包含」语义，扩展已在
+// docs/PROGRESS.md 登记；Nullable/Default 为 2026-11-28 短列补值所加）。
 type Column struct {
 	Name    string
 	Type    string // 规范化类型名（上方常量）
@@ -59,6 +60,10 @@ type Column struct {
 	SetValues  []string // set 取值（有序，位掩码 1<<i）
 	Charset    string   // 字符列字符集（utf8mb4 等）
 	Comment    string   // 列注释（DDL 白名单同步用，08 §3）
+
+	Nullable   bool   // 列可空（IS_NULLABLE = YES）；false = NOT NULL
+	HasDefault bool   // 列声明了显式默认值（COLUMN_DEFAULT 非 SQL NULL）
+	Default    string // 默认值原文（COLUMN_DEFAULT 裸字面量/函数形态；HasDefault=false 时不读）
 }
 
 // UniqueIndexPart 唯一索引的一列。PrefixLength=0 表示完整列索引。

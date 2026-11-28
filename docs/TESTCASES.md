@@ -99,6 +99,7 @@
 | DDL-12（反方） | 注释变更（仅 COMMENT，表+列） | ddlgen 白名单差异（列注释/表注释）→ auto 零干预同步、无挂起、数据续流 | L3 | 验收 95 DDL-12 | ✅-L3 |
 | DDL-13 | **启动对账自动建表**（2026-11-11）：白名单表目标缺失 + ddl_sync=true（auto/pause） | 按源结构建表（列序/主键/唯一键/注释，IF NOT EXISTS 幂等）→ 核对通过、重跑幂等；挂起审批表跳过建表、差异降级告警（重放停回审批）；建表日志 auto_created 计数 | L2 | TestIntegrationVerifyTargetTablesAutoCreate（cmd 首个触库集成） | ✅ |
 | DDL-14（反方） | 缺表 fail-fast 维持面：ddl_sync=false / 组 ddl_policy=ignore / 目标**库**缺失 | 三分支均拒启（ignore=目标结构另有管理人；库级不自动建——Error 1049 可见） | L2 | 同上（t_nosync/t_ignore/ghostdb 分支） | ✅ |
+| DDL-15 | **位点回拨重放窗口跨 ADD COLUMN**（2026-11-28）：历史行像缺尾列 × 新 schema，NOT NULL 默认值列 | **列默认值优先补值**（显式默认→NOT NULL 隐式默认→策略兜底；CURRENT_TIMESTAMP 按事件 Ts 还原=重放幂等；表达式默认拒解析；补值不豁免脱敏/exclude）——NOT NULL 列不再补 NULL，**Error 1048 结构性消除**；计数 action=default；fail_event 仍上抛（ADV-13 不变） | L1+L2 | TestRow_ShortRowColumnDefaultBackfill + TestIntegrationMySQLLoader（真库默认值形态 loader→transform 联动断言） | ✅ |
 
 ## 5. 启动/配置（BOOT/CFG）
 
@@ -230,8 +231,9 @@ L3 脚本 `.verify/v2/35_ms_core.sh`（数据面）+ `46_ms_ha.sh`（故障面�
 8. event_lag_seconds 是活动口径（无新事件时增长=正常）；追平判定看 master_position_lag_bytes=0。
 9. restock 清标记并**自动触发该源重走**（排空→重扫无 done 标记表→续增量，RUNBOOK §2，2026-11-04 语义升级）；
    调用瞬间失位由接管节点兜底——标记已清，当选必重扫。restock 不写持久暂停标志。
-10. 位点回拨后的重放窗口若包含「已放行的 DDL/已删表」：历史行像按 on_convert_error 策略降级转换
-   （缺失尾列置 null/zero+计数告警）、已删表的行事件跳过放行——管线自愈不 fatal（ADV-13）。
+10. 位点回拨后的重放窗口若包含「已放行的 DDL/已删表」：历史行像**列默认值优先**补值
+   （显式默认→NOT NULL 隐式默认→null/zero 策略+计数告警，DDL-15）、已删表的行事件跳过
+   放行——管线自愈不 fatal（ADV-13）。
 11. auth_disabled=true 是显式裸奔豁免：无凭据可访问 Web，但 confirm 门禁仍独立强制（ADV-10）。
 12. **人工暂停是持久意图**（13 §3）：标志存 etcd 无 lease，跨重启/失位保持，直到显式
    resume；热备节点调用 pause/resume 被拒（仅 Leader 承担管线）。恢复从 etcd 位点

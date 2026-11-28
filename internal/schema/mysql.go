@@ -65,8 +65,11 @@ func (l *MySQLLoader) Load(ctx context.Context, schemaName, table string) (*mode
 }
 
 func (l *MySQLLoader) loadColumns(ctx context.Context, schemaName, table string) ([]model.Column, error) {
+	// IS_NULLABLE/COLUMN_DEFAULT 供 transform 短列补值（2026-11-28）：
+	// COLUMN_DEFAULT 为 SQL NULL ⇔ 无显式默认（或显式 DEFAULT NULL，二者补值语义
+	// 均为「无可解析默认值」）；非 NULL 时为裸字面量或函数形态（CURRENT_TIMESTAMP）。
 	const q = `SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME,
-	       NUMERIC_PRECISION, NUMERIC_SCALE, COLUMN_COMMENT
+	       NUMERIC_PRECISION, NUMERIC_SCALE, COLUMN_COMMENT, IS_NULLABLE, COLUMN_DEFAULT
 	       FROM information_schema.COLUMNS
 	       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 	       ORDER BY ORDINAL_POSITION`
@@ -84,20 +87,25 @@ func (l *MySQLLoader) loadColumns(ctx context.Context, schemaName, table string)
 		var (
 			name, dataType, colType string
 			charset, comment        sql.NullString
+			nullable, colDefault    sql.NullString
 			numericPrec, numericScl sql.NullInt64
 		)
-		if err := rows.Scan(&name, &dataType, &colType, &charset, &numericPrec, &numericScl, &comment); err != nil {
+		if err := rows.Scan(&name, &dataType, &colType, &charset, &numericPrec, &numericScl, &comment,
+			&nullable, &colDefault); err != nil {
 			return nil, fmt.Errorf("schema: 扫描 %s.%s 列失败: %w", schemaName, table, err)
 		}
 		any = true
 		p := parseColumnType(colType)
 		c := model.Column{
-			Name:     name,
-			Type:     dataType, // information_schema 规范化类型名，与 model 常量词汇表一致
-			RawType:  colType,
-			Unsigned: p.unsigned,
-			Charset:  charset.String,
-			Comment:  comment.String,
+			Name:       name,
+			Type:       dataType, // information_schema 规范化类型名，与 model 常量词汇表一致
+			RawType:    colType,
+			Unsigned:   p.unsigned,
+			Charset:    charset.String,
+			Comment:    comment.String,
+			Nullable:   nullable.String == "YES",
+			HasDefault: colDefault.Valid,
+			Default:    colDefault.String,
 		}
 		applyPrecision(&c, p, numericPrec, numericScl)
 		if dataType == model.TypeEnum {

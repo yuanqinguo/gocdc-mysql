@@ -1,6 +1,7 @@
 package transform
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -131,12 +132,12 @@ func (t *Transformer) Row(in RowInput) (*model.Event, error) {
 		err           error
 	)
 	if in.Before != nil {
-		if before, err = t.image(meta, rule, masks, in.Before); err != nil {
+		if before, err = t.image(meta, rule, masks, in.Before, in.Ts); err != nil {
 			return nil, err
 		}
 	}
 	if in.After != nil {
-		if after, err = t.image(meta, rule, masks, in.After); err != nil {
+		if after, err = t.image(meta, rule, masks, in.After, in.Ts); err != nil {
 			return nil, err
 		}
 	}
@@ -179,7 +180,7 @@ func (t *Transformer) Row(in RowInput) (*model.Event, error) {
 // image 转换一幅像（before/after）为列名→已脱敏值 map；
 // exclude 列物理移除（10 §2），主键列永不被 exclude（防御性保留）。
 func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
-	masks map[string]model.MaskSpec, raw []any) (map[string]any, error) {
+	masks map[string]model.MaskSpec, raw []any, eventTs uint64) (map[string]any, error) {
 	out := make(map[string]any, len(meta.Columns))
 	if raw != nil && len(raw) > len(meta.Columns) {
 		// 行像比 schema 新（重放中结构漂移竞态）：多余列忽略 + 计数告警——
@@ -192,17 +193,31 @@ func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
 			// binlog 行列数与 schema 不符——两类场景：
 			// ① 位点回拨重放窗口：历史行像（DDL 前形态）× 内存中已刷新的新
 			//    schema（时间机器问题——DDL 早已 Settled，结构无法回退）；
-			// ② 漂移竞态。处置走 on_convert_error 三策略：null/zero 降级单列
-			//    并计数告警；fail_event 策略保持上抛（红线=绝不静默——计数
-			//    告警必发生）。无条件 fatal 会让回拨重放在第一个已放行的
-			//    ADD COLUMN 处死锁、只能 restock 解。
-			v, ferr := t.fail(meta, col, category(col), ReasonColumnCount,
-				errColumnCount(len(raw), len(meta.Columns)))
+			// ② 漂移竞态。补值优先级见 backfill（2026-11-28：列默认值优先，
+			//    修复跨 ADD COLUMN 重放的 1048）；fail_event 策略保持上抛
+			//    （红线=绝不静默——计数告警必发生；无条件 fatal 会让回拨
+			//    重放在第一个已放行的 ADD COLUMN 处死锁、只能 restock 解）。
+			v, ferr := t.backfill(meta, col, len(raw), eventTs)
 			if ferr != nil {
 				return nil, ferr
 			}
 			if isExcluded(rule, col.Name) {
 				continue
+			}
+			if v != nil {
+				if spec, ok := masks[col.Name]; ok {
+					// 脱敏红线（10 §4）：补值不豁免——默认值文本可能敏感
+					// （如手机号形态的列默认值）
+					m, merr := t.maskerFor(spec)
+					if merr != nil {
+						return nil, &ConvertError{
+							Schema: meta.Schema, Table: meta.Table, Column: col.Name,
+							Category: category(col), Reason: ReasonUnsupported,
+							Strategy: t.opts.OnConvertError, Err: merr,
+						}
+					}
+					v = m.Apply(v)
+				}
 			}
 			out[col.Name] = v
 			continue
@@ -228,6 +243,185 @@ func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
 		out[col.Name] = v
 	}
 	return out, nil
+}
+
+// actionDefault 补值指标 action 标签（gocdc_convert_errors_total 的 action 维度；
+// 与策略名并列，与 zero_date 同类）：缺失尾列按「列默认值/隐式默认」补齐。
+const actionDefault = "default"
+
+// backfill 短行缺失列补值（2026-11-28：修复位点回拨重放窗口跨 ADD COLUMN 的
+// Error 1048——NOT NULL 列原补 NULL 显式绑参，目标端必拒写）。
+//
+// 补值优先级：
+//  1. fail_event 策略 → 上抛（ADV-13 既定红线：显式选择者不静默降级）；
+//  2. 列显式默认值（HasDefault）→ columnDefault 解析 + convertValue 按列类别
+//     收敛（输出类型契约与正常转换一致）；CURRENT_TIMESTAMP 用事件 Ts 还原；
+//  3. NOT NULL 无显式默认 → 类别零值（= MySQL 隐式默认，即源端 ALTER 后
+//     历史行的实际读值——补 NULL 不是合法候选，零值才是源端真相）；
+//  4. 其余（可空无默认）→ on_convert_error 策略（null→nil / zero→类别零值）。
+//
+// 计数告警必发生（红线=绝不静默）：2/3 命中记 action=default；4 走
+// t.fail 记策略名。默认值解析失败时 2→3→4 逐级兜底（见 columnDefault）。
+func (t *Transformer) backfill(meta *model.TableMeta, col *model.Column, have int, eventTs uint64) (any, error) {
+	if t.opts.OnConvertError == StrategyFailEvent {
+		return t.fail(meta, col, category(col), ReasonColumnCount,
+			errColumnCount(have, len(meta.Columns)))
+	}
+	if raw, ok := t.columnDefault(col, eventTs); ok {
+		// convertValue 输出类型契约与正常转换一致（int64/uint64/string/float64/
+		// []byte/json.RawMessage）；null 策略下解析失败会返回 nil——raw 非 nil
+		// 而 v 为 nil 即降级发生，落向隐式默认/策略兜底。
+		if v, err := t.convertValue(meta, col, raw); err == nil && (raw == nil || v != nil) {
+			t.countError(meta, col.Name, actionDefault)
+			return v, nil
+		}
+	}
+	if !col.Nullable {
+		t.countError(meta, col.Name, actionDefault)
+		return zeroValue(category(col)), nil
+	}
+	return t.fail(meta, col, category(col), ReasonColumnCount,
+		errColumnCount(have, len(meta.Columns)))
+}
+
+// columnDefault 解析列默认值为补值输入（false = 无可安全解析的默认值，逐级兜底）。
+//
+// information_schema.COLUMN_DEFAULT 原文形态（裸字面量形态经 2026-11-16 review
+// 二轮-1 对真库确证）：裸字面量（数值/字符串/日期时间）、CURRENT_TIMESTAMP[(fsp)]
+// /NOW[(fsp)]、b'01'（bit）、带引号字面量（部分版本/表达式字面量形态）、NULL 文本
+// （防御：该形态通常以 SQL NULL 交付即 HasDefault=false）。
+//
+// 表达式默认（DEFAULT (expr)，8.0.13+）拒绝解析（括号包裹形态或日期/数值类别
+// 解析不过）→ 兜底，绝不把表达式文本当数据透传。
+func (t *Transformer) columnDefault(col *model.Column, eventTs uint64) (any, bool) {
+	if !col.HasDefault {
+		return nil, false
+	}
+	d := strings.TrimSpace(col.Default)
+	if strings.EqualFold(d, "NULL") {
+		return nil, true // 显式 DEFAULT NULL：补值即 NULL（可空列专属，NOT NULL 声明不出此形态）
+	}
+	if s, ok := unquoteLiteral(d); ok {
+		d = s // 带引号形态先去引号，与裸字面量同路
+	}
+	switch category(col) {
+	case catDatetime, catTimestamp:
+		if s, ok := currentTimestampDefault(d, eventTs, t.loc()); ok {
+			return s, true
+		}
+		if !validDatetimeLiteral(d) {
+			return nil, false
+		}
+	case catDate:
+		if !validDateLiteral(d) {
+			return nil, false
+		}
+	case catTime:
+		if !validTimeLiteral(d) {
+			return nil, false
+		}
+	case catBit:
+		if v, ok := bitDefault(d); ok {
+			return v, true
+		}
+		return nil, false
+	default:
+		// 字符/枚举/set/json/二进制/数值类别：裸字面量交给 convertValue 按类别
+		// 收敛校验（数值类别解析失败自然兜底）；括号包裹形态判表达式拒绝。
+		if isExpressionText(d) {
+			return nil, false
+		}
+	}
+	return d, true
+}
+
+// currentTimestampDefault CURRENT_TIMESTAMP/NOW[(fsp)]（大小写不敏感）→ 事件 Ts
+// 按源时区格式化。用事件 Ts 而非重放时刻：补值确定性（同一事件重放补同一值，
+// 幂等不被重放时刻污染）+ 语义忠实（该默认=行写入时刻）。
+func currentTimestampDefault(d string, eventTs uint64, loc *time.Location) (string, bool) {
+	s := strings.ToLower(d)
+	if i := strings.IndexByte(s, '('); i >= 0 {
+		s = s[:i]
+	}
+	if s = strings.TrimSpace(s); s != "current_timestamp" && s != "now" {
+		return "", false
+	}
+	return time.Unix(int64(eventTs), 0).In(loc).Format(mysqlTimeFormat), true
+}
+
+// bitDefault b'0101' 形态的 BIT 默认值 → uint64（convertValue 的 bit 类别接受 uint64 直传）。
+func bitDefault(d string) (uint64, bool) {
+	if len(d) < 3 || d[0] != 'b' && d[0] != 'B' || d[1] != '\'' || d[len(d)-1] != '\'' {
+		return 0, false
+	}
+	digits := d[2 : len(d)-1]
+	var out uint64
+	for i := 0; i < len(digits); i++ {
+		if c := digits[i]; c == '0' || c == '1' {
+			if out>>63 != 0 { // 超 64 位：形态外（BIT 上限 64），走兜底
+				return 0, false
+			}
+			out = out<<1 | uint64(c-'0')
+			continue
+		}
+		return 0, false
+	}
+	return out, true
+}
+
+// unquoteLiteral 带引号字面量形态 'it''s' → it's（'' 为转义单引号，与
+// normalize.parseQuotedList 同规则）。
+func unquoteLiteral(d string) (string, bool) {
+	if len(d) < 2 || d[0] != '\'' || d[len(d)-1] != '\'' {
+		return "", false
+	}
+	return strings.ReplaceAll(d[1:len(d)-1], "''", "'"), true
+}
+
+// isExpressionText 括号包裹形态 = 表达式默认（DEFAULT (expr)）：拒绝解析走兜底。
+// 字面量误伤面 = 首尾恰为括号的字面量文本（罕见，兜底为隐式默认/策略处置并计数）。
+func isExpressionText(d string) bool {
+	return len(d) >= 2 && d[0] == '(' && d[len(d)-1] == ')'
+}
+
+// validDatetimeLiteral DATETIME/TIMESTAMP 字面量形态（日期可单独成立，秒/分数秒可省；
+// 零日期解析失败 → 兜底 → 类别零值恰好同值）。表达式文本必不过 → 兜底。
+func validDatetimeLiteral(d string) bool {
+	for _, layout := range []string{mysqlTimeFracFmt, mysqlTimeFormat, "2006-01-02 15:04", mysqlDateFormat} {
+		if _, err := time.Parse(layout, d); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// validDateLiteral DATE 字面量形态（零日期解析失败 → 兜底 → 类别零值同值）。
+func validDateLiteral(d string) bool {
+	_, err := time.Parse(mysqlDateFormat, d)
+	return err == nil
+}
+
+// validTimeLiteral TIME 字面量形态：[-]h…:mm:ss（小时可 >24 可负，MySQL TIME 语义）。
+func validTimeLiteral(d string) bool {
+	s := strings.TrimPrefix(d, "-")
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 {
+		return false
+	}
+	for i, p := range parts {
+		if p == "" {
+			return false
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return false
+			}
+		}
+		if i == 0 && len(p) > 3 { // 小时段上限 838（3 位）；形态外走兜底
+			return false
+		}
+	}
+	return true
 }
 
 // pkMap 提取主键列→值（脱敏前的转换值，禁脱敏禁排除，05 §2.1/10 §4）。

@@ -2,7 +2,9 @@ package transform
 
 import (
 	"errors"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -178,23 +180,117 @@ func TestRow_ImageShapeErrors(t *testing.T) {
 		// DELETE 带 after 允许（忽略）——不报错即通过
 		_ = err
 	}
-	// 行列数与结构不符（回拨重放窗口：历史行像 × 新 schema）→ on_convert_error
-	// 策略处置（默认 null：缺失尾列置 nil + 计数告警，事件正常产出；非静默）
+	// 行列数与结构不符（回拨重放窗口：历史行像 × 新 schema）→ 补值优先级：
+	// 本 meta 各列均无显式默认且未标 Nullable（= NOT NULL）→ 隐式默认（类别零值，
+	// 即源端 ALTER 后历史行实际读值；NOT NULL 列补 NULL 正是 1048 成因）+ 计数告警
 	短行 := []any{int64(1), "a"} // 2 列 < meta 6 列
-	evShort, err := tr.Row(RowInput{Meta: meta, After: 短行, Type: model.EventInsert})
+	evShort, err := tr.Row(RowInput{Meta: meta, Rule: rule(), After: 短行, Type: model.EventInsert})
 	if err != nil {
 		t.Fatalf("默认 null 策略下短行不应 fatal: %v", err)
 	}
-	for _, c := range []string{"name", "amount", "ext", "password"} {
-		if v, ok := evShort.After[c]; !ok || v != nil {
-			t.Fatalf("缺失尾列 %s 应为 nil: %#v", c, evShort.After[c])
-		}
+	if v := evShort.After["name"]; v != "***" { // "" → mask fixed（补值不豁免脱敏）
+		t.Fatalf("缺失尾列 name 应为隐式默认脱敏值: %#v", v)
+	}
+	if v := evShort.After["amount"]; v != "0" {
+		t.Fatalf("缺失尾列 amount 应为隐式默认: %#v", v)
+	}
+	if v, ok := evShort.After["ext"].(model.RawMessage); !ok || string(v) != "{}" {
+		t.Fatalf("缺失尾列 ext 应为隐式默认: %#v", evShort.After["ext"])
+	}
+	if _, ok := evShort.After["password"]; ok {
+		t.Fatal("exclude 列即使短行补值也必须移除")
 	}
 	if evShort.After["id"] != int64(1) || evShort.After["tenant"] != "a" {
 		t.Fatalf("已有列值应保留: %#v", evShort.After)
 	}
+	// 可空列（Nullable=true）无默认 → null 策略置 nil（现行语义不变）
+	metaNil := userMeta()
+	metaNil.Columns[4].Nullable = true // ext
+	evNil, err := tr.Row(RowInput{Meta: metaNil, After: 短行, Type: model.EventInsert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := evNil.After["ext"]; v != nil {
+		t.Fatalf("可空无默认列应置 nil: %#v", v)
+	}
 	if _, err := tr.Row(RowInput{Meta: nil, After: insertRow(), Type: model.EventInsert}); err == nil {
 		t.Fatal("nil meta 应报错")
+	}
+}
+
+// 短列补值 = 列默认值优先（2026-11-28 修复回拨重放窗口跨 ADD COLUMN 的 1048）：
+// NOT NULL 列不再补 NULL，显式默认 → 隐式默认（类别零值）逐级兜底；
+// CURRENT_TIMESTAMP 用事件 Ts 还原（重放幂等）；补值不豁免脱敏；计数 action=default。
+func TestRow_ShortRowColumnDefaultBackfill(t *testing.T) {
+	m := metrics.New()
+	meta := &model.TableMeta{
+		Schema: "db1", Table: "t", Version: 2,
+		Columns: []model.Column{
+			{Name: "id", Type: model.TypeBigint, IsPK: true},
+			{Name: "level", Type: model.TypeInt, HasDefault: true, Default: "5"},
+			{Name: "note", Type: model.TypeVarchar, HasDefault: true, Default: "''"}, // 带引号形态
+			{Name: "price", Type: model.TypeDecimal, Precision: 10, Scale: 2, HasDefault: true, Default: "0.00"},
+			{Name: "upd_at", Type: model.TypeDatetime, HasDefault: true, Default: "CURRENT_TIMESTAMP"},
+			{Name: "ts_col", Type: model.TypeTimestamp, HasDefault: true, Default: "current_timestamp()"},
+			{Name: "flag", Type: model.TypeBit, Precision: 3, HasDefault: true, Default: "b'101'"},
+			{Name: "status", Type: model.TypeEnum, EnumValues: []string{"NEW", "DONE"}, HasDefault: true, Default: "NEW"},
+			{Name: "created", Type: model.TypeDate, HasDefault: true, Default: "2020-01-01"},
+			{Name: "expr_col", Type: model.TypeVarchar, HasDefault: true, Default: "(CONCAT('a','b'))"}, // 表达式默认 → 拒解析
+			{Name: "opt", Type: model.TypeInt, Nullable: true},                                          // 可空无默认 → 策略处置
+			{Name: "no_def", Type: model.TypeInt},                                                       // NOT NULL 无默认 → 隐式默认（1048 修复点）
+			{Name: "secret", Type: model.TypeVarchar, HasDefault: true, Default: "13800138000"},         // 补值须脱敏
+		},
+		PKColumns: []string{"id"},
+	}
+	r := &model.Rule{Key: "db1.t", Schema: "db1", Table: "t",
+		MaskColumns: map[string]model.MaskSpec{"secret": {Type: model.MaskFixed}}}
+	tr := New(Options{Metrics: m})
+	wantTs := time.Unix(1761624000, 0).UTC().Format(mysqlTimeFormat)
+	ev, err := tr.Row(RowInput{
+		Meta: meta, Rule: r,
+		After:   []any{int64(1)}, // 仅含 id，其余 12 列全缺
+		Type:    model.EventInsert,
+		EventID: "bin.000001:100:1", Ts: 1761624000,
+	})
+	if err != nil {
+		t.Fatalf("默认值优先补值不应 fatal: %v", err)
+	}
+	asserts := map[string]any{
+		"level":    int64(5),     // 显式默认（裸数值）→ int64
+		"note":     "",           // 带引号形态去引号
+		"price":    "0.00",       // decimal 默认保真（string 无损）
+		"upd_at":   wantTs,       // CURRENT_TIMESTAMP → 事件 Ts
+		"ts_col":   wantTs,       // current_timestamp() 同
+		"flag":     uint64(5),    // b'101' → 位解码
+		"status":   "NEW",        // enum 默认
+		"created":  "2020-01-01", // date 字面量
+		"expr_col": "",           // 表达式默认拒解析 → NOT NULL 隐式默认
+		"opt":      nil,          // 可空无默认 → null 策略
+		"no_def":   int64(0),     // NOT NULL 无默认 → 隐式默认（原补 NULL → 1048）
+		"secret":   "***",        // 默认值文本脱敏不豁免
+	}
+	for col, want := range asserts {
+		if got := ev.After[col]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("补值列 %s = %#v，期望 %#v", col, got, want)
+		}
+	}
+	// 计数：12 个缺失列中 opt 走 null 策略、其余 11 个记 action=default（非静默红线）
+	if got := testutil.ToFloat64(m.ConvertErrors.WithLabelValues("", "db1", "t", "opt", "null")); got != 1 {
+		t.Fatalf("可空无默认列应记 null 策略 1 次，实际 %v", got)
+	}
+	if got := testutil.ToFloat64(m.ConvertErrors.WithLabelValues("", "db1", "t", "no_def", "default")); got != 1 {
+		t.Fatalf("隐式默认补值应记 default 1 次，实际 %v", got)
+	}
+
+	// zero 策略：可空无默认列也收敛到类别零值（现行语义不变）
+	evZ, err := New(Options{OnConvertError: StrategyZero}).Row(RowInput{
+		Meta: meta, After: []any{int64(1)}, Type: model.EventInsert, Ts: 1761624000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := evZ.After["opt"]; v != int64(0) {
+		t.Fatalf("zero 策略可空无默认列应为类别零值: %#v", v)
 	}
 }
 

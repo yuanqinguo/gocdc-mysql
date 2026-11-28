@@ -122,6 +122,7 @@ func (w *Watermark) Ack(seq uint64) {
 
 - 转换输入统一取自 binlog 行数据（增量）或文本协议行（全量），**全量路径复用同一转换器**，增量/全量无转换语义漂移。
 - 每次转换附带列元数据（名/类型/索引），供脱敏与消息构建。
+- **短列补值 = 列默认值优先（2026-11-28）**：binlog 行列数 < schema 列数（位点回拨重放窗口跨已放行 ADD COLUMN / 漂移竞态）的缺失尾列，补值优先级 = 列显式默认值（information_schema COLUMN_DEFAULT；CURRENT_TIMESTAMP 按事件 Ts 还原——同一事件重放补同一值，幂等不被重放时刻污染）→ NOT NULL 隐式默认（类别零值 = 源端 ALTER 后历史行的实际读值）→ `on_convert_error` 策略（可空无默认列 null→nil / zero→类别零值）；`fail_event` 仍上抛（ADV-13）。NOT NULL 列从此不再补 NULL——显式绑参 NULL 正是目标端 Error 1048 的成因。表达式默认 `DEFAULT (expr)` 拒解析走兜底（不把表达式文本当数据透传）。计数 action=`default` 与策略名并列（非静默红线不变）。
 - 转换耗时与错误计数暴露为指标（11 文档）。
 
 ## 8. 优雅停机与重放协议

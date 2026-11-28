@@ -344,3 +344,25 @@ KAFKA_IMAGE 覆盖名；③ wsl.exe 内联 for 循环 $var 必被剥皮（本轮
 带变量的循环一律落 .sh。**套件运行契约**：l3_full_1104.sh 尾部四组会撞
 65_mq rmqcons 退场锁（~1min）瞬间失败——锁释放后 run_group.sh 逐组重跑即可；
 ddltest 两套件各自需要 00_reset+10_start 新环境（共享状态会脏绝对计数断言）。
+**短列补值改列默认值优先——修复重放窗口跨 DDL 的 Error 1048（2026-11-28）**：
+位点回拨重放窗口含已放行 ADD COLUMN 时，历史行像（DDL 前形态）缺尾列按
+on_convert_error 策略处置（默认 null 置 NULL）→ sink 显式绑参 NULL 写 NOT NULL
+列 = Error 1048 → 批失败 PAUSED 重放卡死。改为**列默认值优先**：① model.Column
+增 Nullable/HasDefault/Default（MySQLLoader 经 IS_NULLABLE/COLUMN_DEFAULT 采集，
+loadColumns 查询列 +3）；② transform 短列补值优先级 = fail_event 上抛（ADV-13
+红线不变）→ 列显式默认值（COLUMN_DEFAULT 裸字面量/带引号形态/b'01' 位串/
+CURRENT_TIMESTAMP·NOW[(fsp)] 按事件 Ts 还原——同一事件重放补同一值，幂等不被
+重放时刻污染；表达式默认 (expr) 括号包裹形态拒解析兜底，绝不把表达式文本当数据
+透传；值经 convertValue 按列类别收敛，输出类型契约与正常转换一致）→ NOT NULL
+隐式默认（类别零值 = 源端 ALTER 后历史行实际读值）→ 现行 null/zero 策略（可空
+无默认列）。NOT NULL 列不再补 NULL，1048 结构性消除；补值脱敏/exclude 不豁免
+（默认值文本可能敏感）；计数 action=default（与策略名并列，非静默红线不变）。
+**真库确证（集成）**：COLUMN_DEFAULT 形态——decimal 按声明标度补零展开
+（DEFAULT '0' @ (65,30) → "0.000...0" 31 字符）、bit "b'0'"、enum "active"、
+datetime 字面量裸文本、CURRENT_TIMESTAMP(3) 原文；loader→transform 联动断言
+（历史行像 2 列 × 新 schema 12 列）全绿。测试：TestRow_ShortRowColumnDefaultBackfill
+（12 缺列矩阵）+ TestRow_ImageShapeErrors 改隐式默认语义（无 Nullable 标注的
+手工 meta = NOT NULL → 零值兜底）+ 集成联动。文档 6 处：04 §7 补充规则 /
+08 §2（ignore 行 + 已知限制尾注）/ 11 指标 action / TESTCASES DDL-15 + §9 注10 /
+RUNBOOK §5.4（尾部加列自愈、中间位置错位仍走原恢复路径）。验证：Windows
+build/vet/20 包单测绿 + WSL -race 四包 + schema 集成（真 MySQL 容器）。
