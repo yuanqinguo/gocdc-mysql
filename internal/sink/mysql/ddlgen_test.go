@@ -344,3 +344,144 @@ func TestDiffDefs_UniqueIndex(t *testing.T) {
 		t.Fatalf("索引一致不应有语句: %+v", res3.Stmts)
 	}
 }
+
+// TestDiffDefs_AddColumnPosition：ADD COLUMN 位置子句（2026-12-01 F-1 列序保真）——
+// 中间位加列落 AFTER 前驱、首位列落 FIRST、前驱被改名用改名后目标名、前驱被删左移。
+func TestDiffDefs_AddColumnPosition(t *testing.T) {
+	// 中间位：memo(3) 插在 name(2) 后 → AFTER `name`
+	src := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "name", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
+		{Name: "memo", Ordinal: 3, ColumnType: "varchar", RawType: "varchar(128)"},
+	}, PK: []string{"id"}}
+	tgt := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "name", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
+	}, PK: []string{"id"}}
+	res := diffDefs(src, tgt, "dstdb", "t1")
+	if len(res.Stmts) != 1 || !strings.Contains(res.Stmts[0].SQL, "AFTER `name`") {
+		t.Fatalf("中间位加列应带 AFTER 前驱: %+v", res.Stmts)
+	}
+
+	// 首位列：flag(1) 插最前 → FIRST
+	src2 := &tableDef{Cols: []ColDef{
+		{Name: "flag", Ordinal: 1, ColumnType: "tinyint", RawType: "tinyint"},
+		{Name: "id", Ordinal: 2, ColumnType: "bigint", RawType: "bigint"},
+	}, PK: []string{"id"}}
+	tgt2 := &tableDef{Cols: []ColDef{{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"}}, PK: []string{"id"}}
+	res2 := diffDefs(src2, tgt2, "dstdb", "t1")
+	if len(res2.Stmts) != 1 || !strings.Contains(res2.Stmts[0].SQL, " FIRST") {
+		t.Fatalf("首位加列应带 FIRST: %+v", res2.Stmts)
+	}
+
+	// 前驱被改名（同位同型配对）：after_name(3) 的前驱 user_name(2) 改名 target_user
+	// → AFTER `target_user`（CHANGE 先执行，改名后名在执行时已存在）
+	src3 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "user_name", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
+		{Name: "after_name", Ordinal: 3, ColumnType: "varchar", RawType: "varchar(32)"},
+	}, PK: []string{"id"}}
+	tgt3 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "target_user", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
+	}, PK: []string{"id"}}
+	res3 := diffDefs(src3, tgt3, "dstdb", "t1")
+	if len(res3.Stmts) != 2 {
+		t.Fatalf("应生成 CHANGE+ADD 两条: %+v", res3.Stmts)
+	}
+	if !strings.Contains(res3.Stmts[1].SQL, "AFTER `target_user`") {
+		t.Fatalf("前驱被改名时应 AFTER 改名后目标名: %+v", res3.Stmts[1].SQL)
+	}
+
+	// 前驱被删：c3(4) 的前驱 c2(3) 已删 → 左移到 c1(2)
+	src4 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
+		{Name: "c2", Ordinal: 3, ColumnType: "varchar", RawType: "varchar(8)"},
+		{Name: "c3", Ordinal: 4, ColumnType: "varchar", RawType: "varchar(8)"},
+	}, PK: []string{"id"}}
+	tgt4 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
+	}, PK: []string{"id"}}
+	res4 := diffDefs(src4, tgt4, "dstdb", "t1")
+	var addSQL string
+	for _, st := range res4.Stmts {
+		if st.Kind == KindAddColumn {
+			addSQL = st.SQL
+		}
+	}
+	if !strings.Contains(addSQL, "AFTER `c1`") {
+		t.Fatalf("前驱被删应左移到最近存活列: %s (all=%+v)", addSQL, res4.Stmts)
+	}
+}
+
+// TestDiffDefs_AutoIncAttrAndOnUpdate：BLOCKERS B8 两个语义边界——
+// ① 主键集不变时 AUTO_INCREMENT 属性差异生成 ModifySafe（此前静默分歧）；
+// ② 主键变更时不在此生成（由 PK 分支前后置处理，避免 1075 时序冲突）；
+// ③ ON UPDATE 子句透传（二轮-2a：此前目标 DDL 不带该属性）。
+func TestDiffDefs_AutoIncAttrAndOnUpdate(t *testing.T) {
+	pkOnly := func() *tableDef {
+		return &tableDef{Cols: []ColDef{
+			{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		}, PK: []string{"id"}}
+	}
+
+	// ① 同 PK，源端去 AI → attr 调整（MODIFY 不带 AUTO_INCREMENT）
+	src := pkOnly()
+	tgt := pkOnly()
+	tgt.Cols[0].AutoInc = true
+	res := diffDefs(src, tgt, "dstdb", "t1")
+	if len(res.Stmts) != 1 || res.Stmts[0].Kind != KindModifySafe || !res.Whitelisted {
+		t.Fatalf("同 PK 去 AI 应生成白名单内 attr 调整: %+v", res.Stmts)
+	}
+	if strings.Contains(res.Stmts[0].SQL, "AUTO_INCREMENT") {
+		t.Fatalf("去 AI 的 MODIFY 不应带 AUTO_INCREMENT: %s", res.Stmts[0].SQL)
+	}
+
+	// ② 反向：目标缺 AI → MODIFY 带 AUTO_INCREMENT
+	res2 := diffDefs(tgt, src, "dstdb", "t1")
+	if len(res2.Stmts) != 1 || !strings.Contains(res2.Stmts[0].SQL, "AUTO_INCREMENT") {
+		t.Fatalf("补 AI 的 MODIFY 应带 AUTO_INCREMENT: %+v", res2.Stmts)
+	}
+
+	// ③ 主键变更 + AI 列：attr 分支不生成 AI 语句（PK 分支前后置处理）
+	src3 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint", AutoInc: true},
+		{Name: "code", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(32)"},
+	}, PK: []string{"id"}}
+	tgt3 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint", AutoInc: true},
+		{Name: "code", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(32)"},
+	}, PK: []string{"id", "code"}}
+	res3 := diffDefs(src3, tgt3, "dstdb", "t1")
+	for _, st := range res3.Stmts {
+		if st.Kind == KindModifySafe {
+			t.Fatalf("主键变更时 attr 分支不得生成 AI 调整（1075 时序冲突）: %+v", res3.Stmts)
+		}
+	}
+	if len(res3.Stmts) == 0 || res3.Stmts[0].Kind != KindPKChange {
+		t.Fatalf("应仅生成主键变更语句: %+v", res3.Stmts)
+	}
+
+	// ④ ON UPDATE 透传：colDefSQL 输出 EXTRA 原文（含 fsp）
+	c := ColDef{Name: "seen_at", ColumnType: "datetime", RawType: "datetime(3)",
+		OnUpdate: "CURRENT_TIMESTAMP(3)"}
+	sqlText := colDefSQL(c)
+	if !strings.Contains(sqlText, "ON UPDATE CURRENT_TIMESTAMP(3)") {
+		t.Fatalf("colDefSQL 应透传 ON UPDATE: %s", sqlText)
+	}
+	// diffDefs 全链（源为准）：源有 ON UPDATE、目标无 → attr 调整且语句带 ON UPDATE；
+	// 反向（目标多出 ON UPDATE）→ 语句不带 ON UPDATE = 移除
+	src4 := pkOnly()
+	tgt4 := pkOnly()
+	src4.Cols[0].OnUpdate = "CURRENT_TIMESTAMP(3)"
+	res4 := diffDefs(src4, tgt4, "dstdb", "t1")
+	if len(res4.Stmts) != 1 || !strings.Contains(res4.Stmts[0].SQL, "ON UPDATE CURRENT_TIMESTAMP(3)") {
+		t.Fatalf("源有 ON UPDATE 应生成带子句的 attr 调整: %+v", res4.Stmts)
+	}
+	res5 := diffDefs(tgt4, src4, "dstdb", "t1")
+	if len(res5.Stmts) != 1 || strings.Contains(res5.Stmts[0].SQL, "ON UPDATE") {
+		t.Fatalf("目标多出 ON UPDATE 应生成移除型调整: %+v", res5.Stmts)
+	}
+}

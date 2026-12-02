@@ -323,6 +323,7 @@ func (a *app) runStock(srcCtx context.Context, src *sourceState) (model.Position
 	stockSvc := stockf.New(b.srcDB, b.comp.schemaMgr, b.comp.transformer, b.comp.router,
 		src.markers, *src.spec.Stock, b.comp.rules, a.met, src.sid, a.nodeID, logging.L())
 	stockSvc.SetSchemas(b.comp.ruleSchemas)
+	stockSvc.SetTargetDB(b.comp.targetDB) // F-4：done 标记记录解析目标库，换库即重扫
 	src.stockSvc.Store(stockSvc)
 	sres, serr := stockSvc.Run(srcCtx)
 	if serr != nil {

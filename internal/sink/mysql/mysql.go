@@ -3,11 +3,16 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
 	_ "github.com/go-sql-driver/mysql"
+	"go.uber.org/zap"
 
+	"gocdc/internal/logging"
 	"gocdc/internal/metrics"
 	"gocdc/internal/model"
 	"gocdc/internal/sink"
@@ -219,6 +224,18 @@ func (s *Sink) execRun(ctx context.Context, r *run) error {
 	switch r.kind {
 	case runUpsert:
 		_, err = s.db.ExecContext(ctx, buildUpsert(r.db, r.table, r.cols, len(r.rows)), flatten(r.rows)...)
+		// 目标缺列降级（2026-12-01 F-3）：skip 决策=目标保旧结构（DDL-03），
+		// 行像列集宽于目标 → Error 1054。按目标实际列集投影重试一次：被丢弃
+		// 列不可能是目标主键（主键列目标必存在且 NOT NULL），ON DUPLICATE 寻址
+		// 不受影响；丢弃计数进 EventsFailed（reason=target_column_degraded）。
+		if err != nil && isUnknownColumnErr(err) {
+			if derr := s.degradeUpsert(ctx, r); derr != nil {
+				logging.L().Warn("目标缺列降级未受理（维持失败暂停）",
+					zap.String("db", r.db), zap.String("table", r.table), zap.Error(derr))
+			} else {
+				_, err = s.db.ExecContext(ctx, buildUpsert(r.db, r.table, r.cols, len(r.rows)), flatten(r.rows)...)
+			}
+		}
 	case runDelete:
 		_, err = s.db.ExecContext(ctx, buildDelete(r.db, r.table, r.pkCols, len(r.olds)), flatten(r.olds)...)
 	case runPkChange:
@@ -271,6 +288,84 @@ func (k runKind) String() string {
 		return "pk_change"
 	}
 	return "unknown"
+}
+
+// isUnknownColumnErr MySQL Error 1054（Unknown column）判定。
+func isUnknownColumnErr(err error) bool {
+	var me *gomysql.MySQLError
+	return errors.As(err, &me) && me.Number == 1054
+}
+
+// degradeUpsert 目标缺列投影降级：r.cols 收敛到目标实际列集（保序）。
+// 主键列必在目标（NOT NULL 约束），被丢弃的只可能是 skip 后新增的列。
+func (s *Sink) degradeUpsert(ctx context.Context, r *run) error {
+	tgt, err := s.targetColumns(ctx, r.db, r.table)
+	if err != nil {
+		return fmt.Errorf("读取目标列集失败: %w", err)
+	}
+	tgtSet := make(map[string]bool, len(tgt))
+	for _, c := range tgt {
+		tgtSet[strings.ToLower(c)] = true
+	}
+	keep := make([]string, 0, len(r.cols))
+	var dropped []string
+	for _, c := range r.cols {
+		if tgtSet[strings.ToLower(c)] {
+			keep = append(keep, c)
+		} else {
+			dropped = append(dropped, c)
+		}
+	}
+	if len(dropped) == 0 {
+		return fmt.Errorf("1054 但事件列集相对目标无多余项（目标 %d 列）", len(tgt))
+	}
+	// 丢弃列的像位置删除（rows 与 cols 位置对齐）
+	idx := map[string]int{}
+	dropPos := map[int]bool{}
+	for i, c := range r.cols {
+		idx[c] = i
+	}
+	for _, c := range dropped {
+		dropPos[idx[c]] = true
+	}
+	for ri := range r.rows {
+		row := r.rows[ri][:0:0]
+		for i, v := range r.rows[ri] {
+			if !dropPos[i] {
+				row = append(row, v)
+			}
+		}
+		r.rows[ri] = row
+	}
+	r.cols = keep
+	if s.metrics != nil {
+		s.metrics.EventsFailed.WithLabelValues(s.sourceID, s.Name(), "target_column_degraded").
+			Add(float64(len(dropped) * len(r.rows)))
+	}
+	logging.L().Warn("目标缺列，upsert 已按目标列集投影降级（skip=目标保旧结构语义；差异人工处理）",
+		zap.String("db", r.db), zap.String("table", r.table),
+		zap.Strings("dropped", dropped), zap.Int("rows", len(r.rows)))
+	return nil
+}
+
+// targetColumns 目标表现存列清单（information_schema，按列序）。
+func (s *Sink) targetColumns(ctx context.Context, db, table string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+		 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, db, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
 }
 
 // classifyExec 错误分类：可重试原样上抛，不可重试包 ErrPermanent

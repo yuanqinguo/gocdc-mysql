@@ -416,17 +416,6 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 			"TRUNCATE：approve=系统同步清空目标表数据（镜像源端）；skip=目标保留旧数据副本（永久差异，人工处理）")
 	}
 
-	if _, rerr := w.schemaMgr.Refresh(ctx, schemaName, tableName); rerr != nil {
-		// 表被 DROP 等：结构刷新失败按 pause 人工介入，绝不静默跳过
-		w.log.Warn("DDL 后源表结构刷新失败", zap.Error(rerr),
-			zap.String("schema", schemaName), zap.String("table", tableName))
-		// 源表已消亡：缓存条目一并清除——按旧名 Get 此后走 ErrTableNotFound
-		// 跳过路径，而不是命中永不再刷新的陈旧结构（2026-11-16 review P3-1）
-		if errors.Is(rerr, schema.ErrTableNotFound) {
-			w.schemaMgr.Drop(schemaName, tableName)
-		}
-	}
-
 	rec := DDLRecord{
 		ID:     DDLRecordID(schemaName, tableName, u.Pos.Name, u.Pos.Pos),
 		Schema: schemaName, Table: tableName,
@@ -438,6 +427,8 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 	case "ignore":
 		w.log.Warn("DDL ignore（审计）",
 			zap.String("schema", schemaName), zap.String("table", tableName), zap.String("sql", u.Query))
+		// ignore 出口刷新结构缓存：行事件按源新列集继续投递（目标结构另有管理人）
+		w.refreshDDLCache(ctx, schemaName, tableName)
 		w.recordDDL(ctx, rec, DecisionSynced, "ignore 策略自动跳过")
 		if w.forceSave != nil {
 			w.forceSave()
@@ -543,6 +534,22 @@ func isTruncateQuery(q string) bool {
 // pauseOnDDL 暂停等待人工决策（08 §5 A/C 流程）：位点固化 → 写 pending →
 // 阻塞等 approve/skip。水位洞使位点冻结（等待期人工介入语义）。
 // Gate 未装配（兼容路径）→ 停管线。
+// refreshDDLCache 结构缓存刷新（失败仅告警，绝不静默跳过的边界见 P3-1：表消亡清缓存）。
+// 刷新时机纪律（2026-12-01 F-3 修复）：到达时不得无条件刷新——pause 路径挂起后
+// skip=目标保旧结构，meta 若已刷成源新结构，后续行按新列集 upsert 目标缺列 =
+// Error 1054 熔断。各出口按需刷新：ignore 出口 / auto apply 循环内 / approve 循环内。
+func (w *Worker) refreshDDLCache(ctx context.Context, schemaName, tableName string) {
+	if _, rerr := w.schemaMgr.Refresh(ctx, schemaName, tableName); rerr != nil {
+		w.log.Warn("DDL 后源表结构刷新失败", zap.Error(rerr),
+			zap.String("schema", schemaName), zap.String("table", tableName))
+		// 源表已消亡：缓存条目一并清除——按旧名 Get 此后走 ErrTableNotFound
+		// 跳过路径，而不是命中永不再刷新的陈旧结构（2026-11-16 review P3-1）
+		if errors.Is(rerr, schema.ErrTableNotFound) {
+			w.schemaMgr.Drop(schemaName, tableName)
+		}
+	}
+}
+
 func (w *Worker) pauseOnDDL(ctx context.Context, u *EventUnit, rec DDLRecord, schemaName, tableName, reason string) error {
 	if w.forceSave != nil {
 		w.forceSave()
@@ -664,9 +671,12 @@ func (w *Worker) pauseOnDDL(ctx context.Context, u *EventUnit, rec DDLRecord, sc
 				zap.String("id", rec.ID), zap.Int("stmts", total))
 		}
 	case DecisionSkip, DecisionSynced:
-		// synced = 该 DDL 曾被 auto 策略同步过（策略改 pause 后重放）——
-		// 幂等跳过等待，按新 schema 继续
-		w.log.Warn("DDL 决策 skip（按新 schema 继续，审计留痕）", zap.String("id", rec.ID), zap.String("decision", dec))
+		// skip = 目标保旧结构（DDL-03 文档语义）：行结构缓存**不刷新**——meta
+		// 保持与目标一致的旧列集，后续行像的多余列被 transform 投影丢弃+计数
+		// 告警（不阻塞）；新列值在人工对齐目标结构前不入目标（差异人工处理）。
+		// synced = 该 DDL 曾被 auto 策略同步过（策略改 pause 后重放）——幂等放行。
+		w.log.Warn("DDL 决策 skip（目标保旧结构：行事件按旧列集投影、新列值丢弃+告警；人工对齐目标并重启后恢复一致）",
+			zap.String("id", rec.ID), zap.String("decision", dec))
 	default:
 		return fmt.Errorf("pipeline: 未支持的 DDL 决策 %q", dec)
 	}

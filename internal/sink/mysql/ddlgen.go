@@ -58,8 +58,12 @@ type ColDef struct {
 	Nullable   bool
 	Default    sql.NullString
 	AutoInc    bool
-	Comment    string
-	Charset    string
+	// OnUpdate ON UPDATE 子句文本（如 CURRENT_TIMESTAMP(3)）——从 EXTRA
+	// 截取；2026-11-16 二轮-2a 修复：此前目标 DDL 不透传该属性，目标表被
+	// 直写时自动更新时间语义分叉。
+	OnUpdate string
+	Comment  string
+	Charset  string
 }
 
 // DDLStmt 一条目标端对账语句（SQL + 分类 + 白名单标记）。
@@ -176,9 +180,10 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 			srcOnly[c.Name] = c
 		}
 	}
-	pairedSrc := map[string]bool{} // 已配对为改名的源列名
-	pairedTgt := map[string]bool{} // 已配对为改名的目标列名
-	for _, t := range tgt.Cols {   // 目标顺序（ordinal 升序）
+	pairedSrc := map[string]bool{}  // 已配对为改名的源列名
+	pairedTgt := map[string]bool{}  // 已配对为改名的目标列名
+	renamedTo := map[string]string{} // 源旧列名 → 目标新列名（ADD COLUMN 位置子句用）
+	for _, t := range tgt.Cols {    // 目标顺序（ordinal 升序）
 		if _, ok := srcByName[t.Name]; ok {
 			continue
 		}
@@ -197,6 +202,7 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 		}
 		pairedSrc[match.Name] = true
 		pairedTgt[t.Name] = true
+		renamedTo[match.Name] = t.Name
 		add(alter("CHANGE COLUMN %s %s", quote(t.Name), colDefSQL(*match)),
 			KindRenameColumn,
 			fmt.Sprintf("列 %s → %s（改名：同位置 %d + 同类型 %s 推断，数据保留）",
@@ -205,14 +211,29 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 	}
 
 	// ── 加列 / 删列 / 类型变更 ──
+	// 主键集是否变更（决定 AI 属性差异走哪条路径：主键不变时走 attr 调整；
+	// 主键变更时由 PK 分支的前置去 AI / 后置恢复 AI 处理，避免 1075 时序冲突）
+	pkChanged := strings.Join(src.PK, ",") != strings.Join(tgt.PK, ",")
 	for _, s := range src.Cols {
 		t, ok := tgtByName[s.Name]
 		if !ok {
 			if pairedSrc[s.Name] {
 				continue // 已按改名处理
 			}
-			add(alter("ADD COLUMN %s", colDefSQL(s)), KindAddColumn,
-				fmt.Sprintf("加列 %s %s", s.Name, s.RawType), true)
+			// 位置子句（2026-12-01 F-1 列序保真）：目标列序向源收敛——否则
+			// 中间位加列落目标尾部，列序永久漂移（information_schema 对齐
+			// 全靠列名，CDC 数据不受影响，但结构保真与人工对目标直写场景
+			// 受损）。前驱列按「源 ordinal-1 起向左找首个目标存活列」解析：
+			// 同名存活→用它；被改名→用改名后目标名（CHANGE 先执行）；被删→
+			// 继续左移；找不到→FIRST。
+			pos := ""
+			if prev := prevSurvivingCol(src, srcByName, tgtByName, renamedTo, s.Ordinal); prev != "" {
+				pos = " AFTER " + quote(prev)
+			} else if len(tgt.Cols) > 0 {
+				pos = " FIRST"
+			}
+			add(alter("ADD COLUMN %s%s", colDefSQL(s), pos), KindAddColumn,
+				fmt.Sprintf("加列 %s %s%s", s.Name, s.RawType, pos), true)
 			continue
 		}
 		if s.RawType != t.RawType || s.ColumnType != t.ColumnType {
@@ -227,10 +248,21 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 				fmt.Sprintf("列 %s 类型变更 %s → %s", s.Name, t.RawType, s.RawType), false)
 			continue
 		}
-		// 同类型：默认值/可空/注释差异 = 安全属性调整
-		if s.Nullable != t.Nullable || s.Comment != t.Comment || s.Default != t.Default {
+		// 同类型：默认值/可空/注释差异 = 安全属性调整；AI 属性差异仅主键集
+		// 不变时走此路径（BLOCKERS B8：此前 AI 变更不生成语句 → 目标残留 AI
+		// 静默模式分歧；主键变更场景由 PK 分支前后置处理，此处生成会 1075）；
+		// ON UPDATE 子句缺失/不一致同样在此收敛（二轮-2a 透传）
+		if s.Nullable != t.Nullable || s.Comment != t.Comment || s.Default != t.Default ||
+			s.OnUpdate != t.OnUpdate || (!pkChanged && s.AutoInc != t.AutoInc) {
+			why := "属性调整（可空/默认值/注释）"
+			if s.OnUpdate != t.OnUpdate {
+				why = "ON UPDATE 子句调整"
+			}
+			if s.AutoInc != t.AutoInc && s.Nullable == t.Nullable && s.Comment == t.Comment && s.Default == t.Default && s.OnUpdate == t.OnUpdate {
+				why = "AUTO_INCREMENT 属性调整"
+			}
 			add(alter("MODIFY COLUMN %s", colDefSQL(s)), KindModifySafe,
-				fmt.Sprintf("列 %s 属性调整（可空/默认值/注释）", s.Name), true)
+				fmt.Sprintf("列 %s %s", s.Name, why), true)
 		}
 	}
 	for _, t := range tgt.Cols {
@@ -361,6 +393,33 @@ func countWhitelisted(stmts []DDLStmt) int {
 	return n
 }
 
+// prevSurvivingCol 源 ordinal 之前、目标侧仍存活的最近前驱列名（F-1 ADD COLUMN
+// 位置子句）：同名存活优先；被改名用改名后目标名（CHANGE 先于 ADD 执行）；
+// 被删列跳过继续左移；无任何存活前驱返回空（调用方落 FIRST）。
+func prevSurvivingCol(src *tableDef, srcByName, tgtByName map[string]ColDef,
+	renamedTo map[string]string, ordinal int) string {
+	for o := ordinal - 1; o >= 1; o-- {
+		var prev *ColDef
+		for i := range src.Cols {
+			if src.Cols[i].Ordinal == o {
+				prev = &src.Cols[i]
+				break
+			}
+		}
+		if prev == nil {
+			continue
+		}
+		if _, ok := tgtByName[prev.Name]; ok {
+			return prev.Name
+		}
+		if newName, renamed := renamedTo[prev.Name]; renamed {
+			return newName
+		}
+		// 目标已删该列：继续左移
+	}
+	return ""
+}
+
 // uniqueSameSet 两端唯一索引签名集合是否一致（顺序无关）。
 func uniqueSameSet(a, b []model.UniqueIndex) bool {
 	if len(a) != len(b) {
@@ -429,6 +488,11 @@ func loadTableDef(ctx context.Context, db *sql.DB, schemaName, table string) (*t
 		}
 		c.Nullable = nullable.String == "YES"
 		c.AutoInc = strings.Contains(strings.ToLower(extra.String), "auto_increment")
+		// ON UPDATE 子句（EXTRA 如 "on update CURRENT_TIMESTAMP(3)"，可能带
+		// DEFAULT_GENERATED 前缀）——截取原文供 colDefSQL 透传（二轮-2a）
+		if i := strings.Index(strings.ToLower(extra.String), "on update"); i >= 0 {
+			c.OnUpdate = strings.TrimSpace(extra.String[i+len("on update"):])
+		}
 		def.Cols = append(def.Cols, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -521,6 +585,10 @@ func colDefSQL(c ColDef) string {
 	}
 	if c.AutoInc {
 		b.WriteString(" AUTO_INCREMENT")
+	}
+	if c.OnUpdate != "" {
+		// ON UPDATE 子句透传（EXTRA 原文，含 fsp 形态 CURRENT_TIMESTAMP(3)）
+		b.WriteString(" ON UPDATE " + c.OnUpdate)
 	}
 	if c.Comment != "" {
 		b.WriteString(" COMMENT '" + strings.ReplaceAll(c.Comment, "'", "''") + "'")

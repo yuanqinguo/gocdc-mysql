@@ -195,6 +195,73 @@ CREATE TABLE dstdb.t_uq (
 	}
 }
 
+// TestIntegrationSinkTargetColumnDegradation：目标缺列投影降级（2026-12-01 F-3）。
+// skip=目标保旧结构时行像列集宽于目标 → 1054；降级=按目标实际列集投影重写，
+// 缺失列丢弃+EventsFailed 计数，主键寻址不受影响；目标补列后新事件完整落库。
+func TestIntegrationSinkTargetColumnDegradation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	image := envOr("MYSQL_IMAGE", "mysql:8")
+	ctr, err := mysql.Run(ctx, image,
+		mysql.WithDatabase("dstdb"), mysql.WithUsername("root"), mysql.WithPassword("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
+	host, err := ctr.Host(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := ctr.MappedPort(ctx, "3306")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := sql.Open("mysql", fmt.Sprintf("root:test@tcp(%s:%s)/?multiStatements=true", host, port.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	waitPing(t, ctx, admin)
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE IF NOT EXISTS dstdb;
+CREATE TABLE dstdb.t_dg (
+  id bigint NOT NULL,
+  v  varchar(64) NOT NULL DEFAULT '',
+  PRIMARY KEY (id)
+) ENGINE=InnoDB`); err != nil {
+		t.Fatal(err)
+	}
+	sink, err := New(Options{Addr: host + ":" + port.Port(), User: "root", Password: "test", MaxOpenConns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close(ctx)
+
+	// 1) 行像带目标没有的 new_col → 1054 → 降级投影，Send 成功、new_col 丢弃
+	ev := &model.Event{
+		Type: model.EventInsert, Database: "dstdb", Table: "t_dg",
+		Pk:    map[string]any{"id": int64(1)},
+		After: map[string]any{"id": int64(1), "v": "kept", "new_col": "dropped"},
+	}
+	if err := sink.Send(ctx, []*model.Event{ev}); err != nil {
+		t.Fatalf("缺列事件应降级成功而非失败: %v", err)
+	}
+	assertCount(t, ctx, admin, "SELECT COUNT(*) FROM dstdb.t_dg WHERE id=1 AND v='kept'", 1)
+
+	// 2) 目标补列后，新事件完整落库（含此前被丢弃列的新值）
+	if _, err := admin.ExecContext(ctx, "ALTER TABLE dstdb.t_dg ADD COLUMN new_col varchar(32) NULL"); err != nil {
+		t.Fatal(err)
+	}
+	ev2 := &model.Event{
+		Type: model.EventInsert, Database: "dstdb", Table: "t_dg",
+		Pk:    map[string]any{"id": int64(2)},
+		After: map[string]any{"id": int64(2), "v": "kept2", "new_col": "full"},
+	}
+	if err := sink.Send(ctx, []*model.Event{ev2}); err != nil {
+		t.Fatalf("补列后事件应完整写入: %v", err)
+	}
+	assertCount(t, ctx, admin, "SELECT COUNT(*) FROM dstdb.t_dg WHERE id=2 AND v='kept2' AND new_col='full'", 1)
+}
+
 func waitPing(t *testing.T, ctx context.Context, db *sql.DB) {
 	t.Helper()
 	deadline := time.Now().Add(60 * time.Second)

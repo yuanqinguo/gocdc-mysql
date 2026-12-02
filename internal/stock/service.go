@@ -35,6 +35,10 @@ type Service struct {
 	nodeID     string
 	throttleMS int
 	schemas    []string // 参与规则的源库名（装配层注入）
+
+	// TargetDB 规则目标库解析闭包（SetTargetDB 注入；nil = 未装配，标记
+	// 不含目标库语义——升级兼容）。
+	TargetDB func(schema, table string) string
 }
 
 // New 构造。
@@ -67,7 +71,9 @@ func (s *Service) Run(ctx context.Context) (*Result, error) {
 	}
 	res := &Result{}
 
-	// ① 过滤已完成表（06 §5：done → 跳过）
+	// ① 过滤已完成表（06 §5：done → 跳过；2026-12-01 F-4：target_database
+	// 变更 → 标记失效整表重扫——标记键 {db}.{table} 不含目标库，旧实现下
+	// 换目标库后 done 命中跳过 → 新目标库 0 行而管线 running = 静默分歧）
 	var todo []struct {
 		db, table string
 		rule      *model.Rule
@@ -77,6 +83,13 @@ func (s *Service) Run(ctx context.Context) (*Result, error) {
 		mk, err := s.markers.Get(ctx, t.db, t.table)
 		if err != nil {
 			return nil, err
+		}
+		if s.targetChanged(t.db, t.table, mk) {
+			s.log.Warn("目标库已变更，stock 标记失效→整表重扫",
+				zap.String("db", t.db), zap.String("table", t.table),
+				zap.String("old_target_db", mk.TargetDB),
+				zap.String("new_target_db", s.TargetDB(t.db, t.table)))
+			mk = nil // 满标记与断点续扫一并失效
 		}
 		if mk != nil && mk.Status == StatusDone {
 			res.Skipped++
@@ -248,6 +261,7 @@ func (s *Service) scanOne(ctx context.Context, slot int, sess *Session, sc *Scan
 	}
 	if err := s.markers.Put(ctx, db, table, &Marker{
 		Status: StatusDone, SessionID: sess.ID, SnapshotP: sess.Pos, RowsDone: n,
+		TargetDB: s.resolvedTargetDB(db, table),
 	}); err != nil {
 		return err
 	}
@@ -311,6 +325,28 @@ func (s *Service) schemaNames() []string { return s.schemas }
 
 // SetSchemas 注入参与规则的库名清单（装配层从 cfg.Rules 归集）。
 func (s *Service) SetSchemas(schemas []string) { s.schemas = schemas }
+
+// SetTargetDB 注入规则 target_database 解析闭包（表级>组级>全局>同名；cmd
+// components 构造，与 MySQL sink 同源）。nil = 未装配（旧语义：标记与目标库无关）。
+// 2026-12-01 F-4：done 标记记录解析目标库，变更即失效整表重扫。
+func (s *Service) SetTargetDB(f func(schema, table string) string) { s.TargetDB = f }
+
+func (s *Service) resolvedTargetDB(db, table string) string {
+	if s.TargetDB == nil {
+		return ""
+	}
+	return s.TargetDB(db, table)
+}
+
+// targetChanged done 标记的目标库与当前规则解析不一致（换库→重扫）。
+// 旧版标记（无 target_db 字段）与未装配解析器时维持原语义（不失效）——
+// 升级兼容：存量部署的标记视为「目标未变」。
+func (s *Service) targetChanged(db, table string, mk *Marker) bool {
+	if mk == nil || s.TargetDB == nil || mk.TargetDB == "" {
+		return false
+	}
+	return !strings.EqualFold(mk.TargetDB, s.TargetDB(db, table))
+}
 
 func truncate(s string, n int) string {
 	if len(s) <= n {

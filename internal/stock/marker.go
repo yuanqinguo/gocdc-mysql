@@ -39,6 +39,7 @@ type Marker struct {
 	LastPK    []string       `json:"last_pk"` // PK 值文本形态（按列类型还原绑定）
 	ChunkSeq  int64          `json:"chunk_seq"`
 	RowsDone  int64          `json:"rows_done"`
+	TargetDB  string         `json:"target_db,omitempty"` // done 时解析的目标库（2026-12-01 F-4：变更即失效重扫）
 	Error     string         `json:"error,omitempty"`
 }
 
