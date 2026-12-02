@@ -35,8 +35,9 @@ describe('draftFromRules', () => {
     expect(draft[1]!.sinks.mysql).toBe(true)
     expect(draft[1]!.ddlPolicy).toBe('auto')
     expect(draft[1]!.targetDatabase).toBe('merge.admin')
-    // mask 对象形态 → col=type 文本
-    expect(draft[1]!.tables[1]!.maskText).toBe('phone=phone, name=truncate')
+    // mask 对象形态 → col=type 文本（带参走 (key=value) 形态——BLOCKERS B2 修复：
+    // 旧实现丢 keep/salt_env = 静默去盐）
+    expect(draft[1]!.tables[1]!.maskText).toBe('phone=phone, name=truncate(keep=4)')
     expect(draft[1]!.tables[1]!.excludeText).toBe('ext, tmp')
     // 省略 ddl_policy → pause 安全默认
     expect(draft[0]!.ddlPolicy).toBe('pause')
@@ -45,15 +46,47 @@ describe('draftFromRules', () => {
 
 describe('payloadFromDraft', () => {
   const mixed = [...draftFromRules([{ schema: 'db1', sinks: { mysql: true }, tables: [{ table: 't1', do_stock: true, order_by_column: 'id' }] }]), ...draftFromRules(serverRules)]
-  it('草稿 → 服务端契约形态（空值收敛为 undefined；mask 走字符串简写）', () => {
+  it('草稿 → 服务端契约形态（空值收敛为 undefined；mask 无参字符串简写、带参对象形态）', () => {
     const payload = payloadFromDraft(mixed)
     expect(payload[1]!.schema).toBe('edu.mall.admin')
     expect(payload[1]!.ddl_policy).toBe('auto')
     expect(payload[1]!.sinks?.mysql).toEqual({ enabled: true })
-    expect(payload[1]!.tables?.[1]!.mask_columns).toEqual({ phone: 'phone', name: 'truncate' })
+    expect(payload[1]!.tables?.[1]!.mask_columns).toEqual({
+      phone: { type: 'phone' },
+      name: { type: 'truncate', keep: 4 },
+    })
     expect(payload[1]!.tables?.[1]!.exclude_columns).toEqual(['ext', 'tmp'])
     expect(payload[1]!.tables?.[0]!.mask_columns).toBeUndefined()
     expect(payload[1]!.tables?.[0]!.order_by_column).toBe('id')
+  })
+  it('带参 mask 往返无损（BLOCKERS B2：salt_env/keep/value 不被编辑器丢弃）', () => {
+    const salted: RuleGroup[] = [
+      {
+        schema: 'db2',
+        sinks: { mysql: true },
+        tables: [
+          {
+            table: 't1',
+            do_stock: true,
+            order_by_column: 'id',
+            mask_columns: {
+              code: { type: 'hash_md5', salt_env: 'MY_SALT' },
+              note: { type: 'truncate', keep: 3 },
+              tag: { type: 'fixed', value: '***' },
+            },
+          },
+        ],
+      },
+    ]
+    const draft = draftFromRules(salted)
+    expect(draft[0]!.tables[0]!.maskText).toBe(
+      'code=hash_md5(salt_env=MY_SALT), note=truncate(keep=3), tag=fixed(value=***)',
+    )
+    const payload = payloadFromDraft(draft)
+    expect(payload[0]!.tables?.[0]!.mask_columns).toEqual(salted[0]!.tables[0]!.mask_columns)
+    // 二次往返仍无损
+    const back = draftFromRules(payload)
+    expect(back[0]!.tables[0]!.maskText).toBe(draft[0]!.tables[0]!.maskText)
   })
   it('往返无损：draft → payload → draft', () => {
     const once = draftFromRules(mixed)
@@ -94,8 +127,11 @@ describe('文本编解码', () => {
     expect(parseExclude('  ')).toEqual([])
   })
   it('parseMask 支持 = 与 : 与中文冒号', () => {
-    expect(parseMask('phone=phone, name:truncate')).toEqual({ phone: 'phone', name: 'truncate' })
-    expect(parseMask('p＝q')).toEqual({ p: 'q' })
+    expect(parseMask('phone=phone, name:truncate')).toEqual({
+      phone: { type: 'phone' },
+      name: { type: 'truncate' },
+    })
+    expect(parseMask('p＝q')).toEqual({ p: { type: 'q' } })
     expect(parseMask('')).toEqual({})
   })
   it('format 双向', () => {

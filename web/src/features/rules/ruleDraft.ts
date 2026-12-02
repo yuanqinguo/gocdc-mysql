@@ -45,7 +45,7 @@ export function draftFromRules(rules: RuleGroup[]): GroupDraft[] {
   }))
 }
 
-/** 草稿 → PUT body 的 rules（服务端契约形态；mask 走字符串简写）。 */
+/** 草稿 → PUT body 的 rules（服务端契约形态；mask 带参时发对象形态，参数不丢）。 */
 export function payloadFromDraft(drafts: GroupDraft[]): RuleGroup[] {
   return drafts.map((g) => ({
     schema: g.schema.trim(),
@@ -110,21 +110,61 @@ export function formatExclude(list: string[]): string {
   return list.join(', ')
 }
 
-/** "phone=phone, name=truncate" → {phone:"phone", name:"truncate"}（=/: 分隔，含全角）。 */
-export function parseMask(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
+/** 脱敏规格草稿形态（与服务端 MaskSpec 对齐；BLOCKERS B2 完整编解码）。 */
+export interface MaskSpecDraft {
+  type: string
+  value?: string
+  keep?: number
+  salt_env?: string
+}
+
+/**
+ * mask 文本 → 规格。支持参数形态（BLOCKERS B2 完整修法——编辑器此前只发
+ * 字符串简写，保存带参脱敏会静默丢 salt_env/keep/value）：
+ *   "phone=phone, name=truncate(keep=3), code=hash_md5(salt_env=MY_SALT)"
+ * 参数以 (key=value,...) 携带；value 含逗号/空白时请改 YAML（文本形态限制）。
+ */
+export function parseMask(text: string): Record<string, MaskSpecDraft> {
+  const out: Record<string, MaskSpecDraft> = {}
   for (const line of text.split(/[,，\n]+/)) {
     const item = line.trim()
     if (!item) continue
     const m = item.match(/^([^\s=＝:：]+)\s*[=＝:：]\s*(.+)$/)
-    if (m) out[m[1]!.trim()] = m[2]!.trim()
+    if (!m) continue
+    const col = m[1]!.trim()
+    const specText = m[2]!.trim()
+    const pm = specText.match(/^([A-Za-z0-9_]+)\((.*)\)$/)
+    if (pm) {
+      const spec: MaskSpecDraft = { type: pm[1]!.toLowerCase() }
+      for (const kv of pm[2]!.split(/[;；,，]/)) {
+        const pair = kv.split(/[=＝]/)
+        if (pair.length !== 2) continue
+        const k = pair[0]!.trim()
+        const v = pair[1]!.trim()
+        if (k === 'keep') spec.keep = Number(v) || 0
+        else if (k === 'value') spec.value = v
+        else if (k === 'salt_env') spec.salt_env = v
+      }
+      out[col] = spec
+    } else {
+      out[col] = { type: specText }
+    }
   }
   return out
 }
 
-export function formatMask(map: Record<string, string | { type: string }>): string {
+export function formatMask(
+  map: Record<string, string | { type: string; value?: string; keep?: number; salt_env?: string }>,
+): string {
   return Object.entries(map)
-    .map(([col, spec]) => `${col}=${typeof spec === 'string' ? spec : spec.type}`)
+    .map(([col, spec]) => {
+      if (typeof spec === 'string') return `${col}=${spec}`
+      const params: string[] = []
+      if (spec.value) params.push(`value=${spec.value}`)
+      if (spec.keep) params.push(`keep=${spec.keep}`)
+      if (spec.salt_env) params.push(`salt_env=${spec.salt_env}`)
+      return params.length > 0 ? `${col}=${spec.type}(${params.join(',')})` : `${col}=${spec.type}`
+    })
     .join(', ')
 }
 

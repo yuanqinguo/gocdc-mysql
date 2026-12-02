@@ -187,14 +187,14 @@ func run(opts *options) error {
 		})
 		webDeps.Elector = el
 		webDeps.Resign = func() { el.RequestResign() }
-		if closeWeb := startAdminServer(cfg, webDeps); closeWeb != nil {
+		if closeWeb := startAdminServer(cfg, webDeps, stop); closeWeb != nil {
 			defer closeWeb()
 		}
 		// ⑧ 主生命周期 = 选举循环（ctx 取消 → Resign → OnLost 停全部源）
 		runErr = el.Run(ctx)
 	} else {
 		// 单节点：无 elector（/status role=single、resign 无效），直接 leader 启动
-		if closeWeb := startAdminServer(cfg, webDeps); closeWeb != nil {
+		if closeWeb := startAdminServer(cfg, webDeps, stop); closeWeb != nil {
 			defer closeWeb()
 		}
 		runErr = rt.runSingleLeader(ctx)

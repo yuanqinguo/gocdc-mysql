@@ -201,6 +201,16 @@ func (h apiHandlers) putRulesOf(sd *SourceDeps, c *gin.Context) {
 		return
 	}
 
+	// 带参脱敏降级护栏（BLOCKERS B2，三轮-3，安全相关）：编辑器以字符串简写
+	// 提交会把 salt_env/keep/value 静默丢掉——同类型去参即拒绝（换算法/整列
+	// 删除 mask 是显式意图，不拦）。
+	if lost := config.LostMaskParams(oldRules, body.Rules); len(lost) > 0 {
+		respondErrData(c, 422, "脱敏参数将被丢弃（未保存）："+
+			strings.Join(lost, "；")+
+			"。编辑器不支持带参脱敏（盐/保留位/替换值）编辑——请经 YAML/etcdctl 修改该表，或原样保留 mask_columns", nil)
+		return
+	}
+
 	added, removed, modified := config.DiffRules(oldRules, body.Rules)
 	var report PreflightReport
 	if h.Preflight != nil {

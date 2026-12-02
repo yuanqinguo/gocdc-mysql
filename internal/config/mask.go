@@ -64,3 +64,45 @@ func validateMaskSpec(column string, m MaskSpec) error {
 		return fmt.Errorf("mask_columns[%s].type %q 不在算法集（fixed/hash_md5/hash_sha256/phone/email/truncate/null）", column, m.Type)
 	}
 }
+
+// hasMaskParams spec 是否携带参数（fixed 的替换值 / truncate 的保留位 /
+// hash 的盐环境变量）。
+func hasMaskParams(m MaskSpec) bool {
+	return m.Value != "" || m.Keep != 0 || m.SaltEnv != ""
+}
+
+// LostMaskParams PUT rules 护栏（BLOCKERS B2，2026-11-16 三轮-3）：对比新旧规则，
+// 找出「带参脱敏被降级为同类型无参」的位置。规则编辑器以字符串简写提交
+// （只有 type），会把 salt_env/keep/value 静默丢掉——安全属性劣化必须显式拒绝，
+// 而不是静默落盘。整列删除 mask / 更换算法类型 = 用户显式意图，不拦。
+// 返回人读清单（空 = 无降级）。
+func LostMaskParams(old, newRules []Rule) []string {
+	type key struct{ schema, table, col string }
+	oldSpecs := map[key]MaskSpec{}
+	for _, g := range old {
+		for _, t := range g.Tables {
+			for col, spec := range t.MaskColumns {
+				oldSpecs[key{g.Schema, t.Table, col}] = spec
+			}
+		}
+	}
+	var lost []string
+	for _, g := range newRules {
+		for _, t := range g.Tables {
+			for col, spec := range t.MaskColumns {
+				old, ok := oldSpecs[key{g.Schema, t.Table, col}]
+				if !ok || !hasMaskParams(old) {
+					continue
+				}
+				if spec.Type != old.Type { // 换算法 = 显式意图
+					continue
+				}
+				if !hasMaskParams(spec) {
+					lost = append(lost, fmt.Sprintf("%s.%s 列 %s 的脱敏参数将被丢弃（原 %s 带参）",
+						g.Schema, t.Table, col, old.Type))
+				}
+			}
+		}
+	}
+	return lost
+}

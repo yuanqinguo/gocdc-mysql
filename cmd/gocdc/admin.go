@@ -235,7 +235,9 @@ func (a *app) sourceList() []api.SourceSummary {
 
 // startAdminServer 启动 admin HTTP server（web.enabled=false 时不监听，
 // 返回 nil 清理函数）。由调用方 defer 返回的清理（3s 优雅关闭）。
-func startAdminServer(cfg *config.Config, deps api.Deps) func() {
+// 监听失败（端口占用等）→ stop() fail-fast：headless 进程会让集群服务级重启
+// 编排永久卡死（2026-11-16 三轮-1 / BLOCKERS B1），口径与 metrics 端口一致。
+func startAdminServer(cfg *config.Config, deps api.Deps, stop context.CancelFunc) func() {
 	if !cfg.Observability.Web.Enabled {
 		return nil
 	}
@@ -249,7 +251,8 @@ func startAdminServer(cfg *config.Config, deps api.Deps) func() {
 	}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logging.L().Error("Web 端口监听失败", zap.Error(err))
+			logging.L().Error("Web 端口监听失败（触发停机）", zap.Error(err))
+			stop()
 		}
 	}()
 	logging.L().Info("admin Web 就绪", zap.String("addr", cfg.Observability.Web.Addr))
