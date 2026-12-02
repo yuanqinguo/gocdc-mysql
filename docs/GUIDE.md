@@ -414,13 +414,15 @@ curl http://127.0.0.1:9595/metrics                            # Prometheus 指�
 3. **server_id 唯一**：每节点独立（99001/99002/…），与任何真实从库不同。
 4. **复制账号最小授权**：SELECT + REPLICATION SLAVE + REPLICATION CLIENT + RELOAD/BACKUP_ADMIN；不给 SUPER。
 5. **密码全走 `${ENV}`**：配置文件/etcd 里无明文；`auth_disabled` 只允许纯内网且显式声明。
-6. **集群 ≥2 节点 + etcd 3 节点**：etcd 是协调面单点，quorum 丢失=全停（安全态）。
-7. **配置进 etcd**：默认键 `/config/edu.mall.gocdc/system`（多集群共享 etcd 时以引导桩 `config_center.key` 或 `-config-key` 显式区分，如 `/gocdc/{cluster}/config`），改配置滚动重启（不热更）。
-8. **RocketMQ topic 预建+FIFO**；Kafka `max_message_bytes` ≤ broker 限制。
-9. **ddl_sync 谨慎开**：auto 策略只自动执行白名单（加列/扩容/注释/CREATE）；DROP 类任何策略都要人工。
-10. **验证/对账常态化**：每日低峰 `POST /verify` 抽样核对（被 mask 表除外——脱敏列必然 DIFF）。
-11. **升级前**：确认无 pending DDL、无暂停规则、lag 归零；滚动 = 先备后主 + resign。
-12. **告警接入**：Grafana dashboard（deploy/grafana）+ 关键指标：`gocdc_leader_state`（无主）、
+6. **全程内网部署（设计前提）**：gocdc 与源库/目标库/etcd 之间必须为可信内网——
+   MySQL 连接不加密；跨不可信网段部署前必须先接线 TLS（RUNBOOK §8 / BLOCKERS B3）。
+7. **集群 ≥2 节点 + etcd 3 节点**：etcd 是协调面单点，quorum 丢失=全停（安全态）。
+8. **配置进 etcd**：默认键 `/config/edu.mall.gocdc/system`（多集群共享 etcd 时以引导桩 `config_center.key` 或 `-config-key` 显式区分，如 `/gocdc/{cluster}/config`），改配置滚动重启（不热更）。
+9. **RocketMQ topic 预建+FIFO**；Kafka `max_message_bytes` ≤ broker 限制。
+10. **ddl_sync 谨慎开**：auto 策略只自动执行白名单（加列/扩容/注释/CREATE）；DROP 类任何策略都要人工。
+11. **验证/对账常态化**：每日低峰 `POST /verify` 抽样核对（被 mask 表除外——脱敏列必然 DIFF）。
+12. **升级前**：确认无 pending DDL、无暂停规则、lag 归零；滚动 = 先备后主 + resign。
+13. **告警接入**：Grafana dashboard（deploy/grafana）+ 关键指标：`gocdc_leader_state`（无主）、
     `gocdc_pipeline_paused`（暂停）、`gocdc_master_position_lag_bytes`（积压）、`gocdc_position_save_failures_total`（位点写失败）。
 
 ## 10. FAQ（对照真实验证结论）

@@ -37,6 +37,12 @@
 - 列改名按「同 ORDINAL_POSITION + 同 DATA_TYPE」配对推断，生成 `CHANGE COLUMN`
   （数据保留，改名+类型微调一条覆盖）；误配对（实为同位删+加同型）后果 = 旧值
   残留至该行下次 upsert，审计明细逐条列出推断依据。
+- `skip`（2026-12-01 F-3 修复）：目标保旧结构，行结构缓存**不刷新**、行事件在
+  sink 侧**按目标现存列集投影写入**（行像多出的新列丢弃 + `EventsFailed{reason=
+  "target_column_degraded"}` 计数，管线不中断）；人工对齐目标并重启后恢复全列
+  一致。修复前：到达时无条件刷新缓存 → skip 后 meta=源新结构而目标缺列 → 下一条
+  行事件 upsert `Error 1054` 不可重试熔断。刷新时机纪律：到达不刷，各出口按需刷
+  （ignore 出口 / auto apply 循环内 / approve 循环内）。
 - 断点续跑命中已决 approve/skip = **只放行不重执行**（重复 ALTER 必报错）；approve
   首次执行失败后人工修复目标库，重启重放即放行，残余差异由后续 DDL diff 自愈。
 - 索引/charset/分区等列级以外的差异不参与对账（也不阻塞行同步）。

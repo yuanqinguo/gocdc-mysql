@@ -366,3 +366,47 @@ datetime 字面量裸文本、CURRENT_TIMESTAMP(3) 原文；loader→transform �
 08 §2（ignore 行 + 已知限制尾注）/ 11 指标 action / TESTCASES DDL-15 + §9 注10 /
 RUNBOOK §5.4（尾部加列自愈、中间位置错位仍走原恢复路径）。验证：Windows
 build/vet/20 包单测绿 + WSL -race 四包 + schema 集成（真 MySQL 容器）。
+
+**形式化验证 F-3/F-1 双修复——skip 后 1054 熔断根治 + ADD COLUMN 列序保真（2026-12-01）**：
+按形式化验证思想建 `.verify/formal/`（LTS 模型 MODEL.md：状态空间 ×16 类迁移字母表
+×I1-I10 机械判定器），DDL 全类别矩阵 + 生命周期矩阵端到端实跑。**F-3（P1，skip 后
+1054 熔断）**：DDL 到达时无条件 `schemaMgr.Refresh` → pause 挂起 skip（目标保旧结构）
+后 meta=源新结构而目标缺列 → 该表下一条行 upsert `Error 1054` 不可重试 → 管线 PAUSED。
+DDL-03「继续同步」语义破坏；v2 E3 未抓到的根因=skip 后无 DML 探针（组合态缺口实锤）。
+修复两层：① worker 刷新时机纪律——到达不刷，各出口按需刷（ignore 出口 / auto apply
+循环内 / approve 循环内，新增 refreshDDLCache helper；skip 路径保持旧列集=宽行像被
+transform 投影丢弃+计数告警=文档化「差异人工处理」）；② mysql sink 缺列投影降级兜底
+（Error 1054 → 按目标 information_schema 现存列集重写重试一次，主键列不可能被丢
+（目标 NOT NULL 约束），丢弃列 `EventsFailed{reason=target_column_degraded}` 计数 +
+WARN 留痕；覆盖「skip 后重启 meta 未缓存/首行即新 schema」残余边界）。回归
+TestHandleDDL_SkipDoesNotRefreshSchemaCache / TestHandleDDL_IgnoreRefreshesSchemaCache
+（计数加载器直接观测 Refresh 时机）+ TestIntegrationSinkTargetColumnDegradation（真库
+降级→补列→完整落库）。**F-1（P2，列序漂移）**：ddlgen ADD COLUMN 不带位置子句 →
+中间位加列落目标尾部、列序永久漂移（I4 保真缺口；CDC 数据面按列名绑定不受影响）。
+修复=ADD COLUMN 生成 `AFTER \`前驱\``/`FIRST`：前驱=源 ordinal-1 起向左找首个目标
+存活列（同名存活→用它；被改名→用改名后目标名（CHANGE 先执行）；被删→左移）；
+TestDiffDefs_AddColumnPosition 四形态锁定。**顺带确证两条边界**：① 表达式默认值
+`DEFAULT (uuid())` 在 GTID 源上被 MySQL ERROR 1674（unsafe）拒绝——场景在真 CDC
+环境不可达，产品无需处理；② AUTO_INCREMENT 属性变更（源端去 AI）不生成对账语句
+（attr diff 只比 Nullable/Comment/Default）→ 挂窗静默分歧（低危，KNOWN 候选——
+F1-11 探针实证，恢复 ALTER 后自愈）。文档：RUNBOOK §5-2（skip 投影语义）/
+arch 08（skip 修复段）/ TESTCASES DDL-03（补 skip 后 DML 探针要求）+ DDL-16 新增。
+
+**上线阻断项修复批次 + 修复后全量形式化验证 ALL_PASS（2026-12-01 傍晚）**：用户拍板
+B3 TLS 豁免（局域网部署定位；内网前提显式化进 RUNBOOK §8/GUIDE §9-6）并令修复其余项。
+**B1**（三轮-1）：startAdminServer 增 stop 参数，监听失败触发停机（口径对齐 metrics）；
+回归 TestStartAdminServer_ListenFailFast/DisabledReturnsNil（cmd/gocdc/admin_weblisten_test.go）。
+**B2**（三轮-3，安全）：两层——服务端护栏 config.LostMaskParams（PUT rules 同类型去参
+→ 422 不落盘；换算法/整列删 mask=显式意图放行）接线 config_edit.go；前端按完整修法
+实现 `列=算法(参数=值)` 双向编解码（ruleDraft.ts parseMask/formatMask，带参以对象形态
+提交参数不丢；旧实现丢 keep/salt_env 的行为连带 3 个断言更新为正确语义）。
+**B8**（用户拍板修复）：① diffDefs attr 条件纳入 AUTO_INCREMENT（仅主键集不变时，
+主键变更场景仍由 PK 分支前置/后置处理避免 1075 时序冲突）；② ON UPDATE 子句透传
+（ColDef.OnUpdate 从 EXTRA 截取，colDefSQL 输出原文含 fsp）。文档：docs/BLOCKERS-2026-12-01.md
+（新建，8 项含证据/方案/验收/实现记录；B3 WAIVED 留审批人与复启条件）+ RUNBOOK §8 +
+GUIDE §9-6。测试增量：cmd 2 单测 + api 2 测试（4+5 分支）+ ddlgen 4 场景 + vitest
+44 用例（dist 重建）。**验证**：Windows 全量单测绿 + rerun_all.sh 六阶段 ALL_PASS
+（l1_race/envA/envB/l2/l3_v2/e2e，含 B1/B2/B8 修复的二进制；F1-11 AI 探针在修复后
+语义反转正确：去 AI 变更现走白名单 auto 应用、目标收敛）+ Windows L1 EXIT=0。
+上线剩余：B4 灾备文档+演练、B6 CI 门禁、B7 告警/binlog 对表、B5 影子期（等 CICD 镜像）。
+工作区全部改动仍未提交，等用户指令分批 commit。

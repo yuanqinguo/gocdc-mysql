@@ -87,7 +87,7 @@
 |----|------|------|------|--------|------|
 | DDL-01 | auto：ADD COLUMN 自动同步+行携新列 | 零干预收敛 | L2+L3 | TestIntegrationDDLPolicies + 验收 E1 | ✅ |
 | DDL-02 | auto：varchar 扩容 | 自动同步、长值无损 | L2+L3 | TestIntegrationDDLPolicies + 验收 E2 | ✅ |
-| DDL-03 | 白名单外（DROP）→ pause 挂起 → skip | 目标保旧结构、继续同步、审计 | L2+L3 | TestIntegrationDDLPolicies + 验收 E3/E5 | ✅ |
+| DDL-03 | 白名单外（DROP）→ pause 挂起 → skip（**含 skip 后 DML 探针**，2026-12-01 补——E3 时代缺该探针漏掉了 skip 后 1054 熔断） | 目标保旧结构、**skip 后新 DML 按目标列集投影继续同步**（新列值丢弃+告警）、审计 | L1+L2+L3 | TestHandleDDL_SkipDoesNotRefreshSchemaCache + TestIntegrationSinkTargetColumnDegradation + F2-7（fv-formal） | ✅ |
 | DDL-04 | 默认 pause + 白名单内 → Web approve 自动执行 | 一次点击全自动（含新列数据流动） | L3 | 验收 E4 | ✅-L3 |
 | DDL-05 | CREATE 白名单外表 → 过滤（组形态下无新表自动接入） | 无挂起、目标不建表、数据不流、管线不停 | L3 | 验收 E7' | ✅-L3 |
 | DDL-06 | **approve 竞态：挂起期间源表被删/改名** | 过期放行（audit skip）、管线不死、后续流动 | L2 | TestIntegrationDDLExpiredDuringPause | ✅ |
@@ -100,6 +100,7 @@
 | DDL-13 | **启动对账自动建表**（2026-11-11）：白名单表目标缺失 + ddl_sync=true（auto/pause） | 按源结构建表（列序/主键/唯一键/注释，IF NOT EXISTS 幂等）→ 核对通过、重跑幂等；挂起审批表跳过建表、差异降级告警（重放停回审批）；建表日志 auto_created 计数 | L2 | TestIntegrationVerifyTargetTablesAutoCreate（cmd 首个触库集成） | ✅ |
 | DDL-14（反方） | 缺表 fail-fast 维持面：ddl_sync=false / 组 ddl_policy=ignore / 目标**库**缺失 | 三分支均拒启（ignore=目标结构另有管理人；库级不自动建——Error 1049 可见） | L2 | 同上（t_nosync/t_ignore/ghostdb 分支） | ✅ |
 | DDL-15 | **位点回拨重放窗口跨 ADD COLUMN**（2026-11-28）：历史行像缺尾列 × 新 schema，NOT NULL 默认值列 | **列默认值优先补值**（显式默认→NOT NULL 隐式默认→策略兜底；CURRENT_TIMESTAMP 按事件 Ts 还原=重放幂等；表达式默认拒解析；补值不豁免脱敏/exclude）——NOT NULL 列不再补 NULL，**Error 1048 结构性消除**；计数 action=default；fail_event 仍上抛（ADV-13 不变） | L1+L2 | TestRow_ShortRowColumnDefaultBackfill + TestIntegrationMySQLLoader（真库默认值形态 loader→transform 联动断言） | ✅ |
+| DDL-16 | **skip 后 1054 熔断根治**（2026-12-01 F-3）：skip=目标保旧结构，但到达时无条件刷缓存 → meta=源新结构、目标缺列 → 下一条行 upsert Error 1054 不可重试熔断（E3 无 skip 后 DML 探针漏检） | 修复=刷新时机纪律（到达不刷，ignore 出口/auto apply 循环/approve 循环各刷）+ **sink 缺列投影降级**（1054 → 按目标现存列集重试，丢弃列 EventsFailed{reason=target_column_degraded} 计数，主键寻址不受影响，目标补列后新事件完整落库）；回归=两刷新纪律单测 + 真库降级集成 | L1+L2+L3 | TestHandleDDL_SkipDoesNotRefreshSchemaCache / TestHandleDDL_IgnoreRefreshesSchemaCache / TestIntegrationSinkTargetColumnDegradation + F2-7 | ✅ |
 
 ## 5. 启动/配置（BOOT/CFG）
 
