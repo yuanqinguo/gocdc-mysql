@@ -12,6 +12,7 @@ package pipeline
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -480,5 +481,151 @@ func dumpRows(t *testing.T, ctx context.Context, db *sql.DB) {
 			return
 		}
 		t.Logf("  %s id=%d buyer_name=%q amount=%v remark=%q", side, id, bn.String, am, rm.String)
+	}
+}
+
+// TestIntegrationDDLAutoAll 全自动档真库回归（2026-12-04 auto_all）：白名单外
+// DDL（DROP COLUMN）不挂起直接全量对账执行、行事件持续流动；TRUNCATE 自动镜像
+// 清空目标（全程零审批、零 pending）。
+func TestIntegrationDDLAutoAll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	ctr, err := startDDLMysql(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
+	host, _ := ctr.Host(ctx)
+	port, _ := ctr.MappedPort(ctx, "3306")
+	addr := host + ":" + port.Port()
+
+	_, eend, ecleanup, err := startDDLEtcd(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ecleanup)
+
+	admin, err := sql.Open("mysql", "root:test@tcp("+addr+")/srcdb?multiStatements=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	waitReady(t, ctx, admin)
+	if _, err := admin.ExecContext(ctx, `
+CREATE DATABASE IF NOT EXISTS dstdb;
+CREATE TABLE IF NOT EXISTS srcdb.t_all (
+  id bigint NOT NULL PRIMARY KEY,
+  name varchar(32) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dstdb.t_all LIKE srcdb.t_all;`); err != nil {
+		t.Fatal(err)
+	}
+	file, pos, err := queryMasterStatus(ctx, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcDB, err := sql.Open("mysql", "root:test@tcp("+addr+")/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcDB.Close()
+
+	doTrue := true
+	rules, err := CompileRules([]config.Rule{{
+		Schema: "srcdb", TargetDatabase: "dstdb", DDLPolicy: "auto_all",
+		Sinks:  &config.RuleSinks{MySQL: config.RuleSink{Enabled: true}},
+		Tables: []config.TableRule{{Table: "t_all", OrderByColumn: "id", DoStock: &doTrue}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli, err := etcdx.New(etcdx.Options{Endpoints: eend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	gate := NewDDLGate(etcdx.NewKV(cli), "/gocdc/ddlautoall/events/ddl")
+
+	schemaMgr := newDDLSchemaMgr(srcDB)
+	tr := transform.New(transform.Options{Timezone: time.UTC})
+	msink, err := mysqlsink.New(mysqlsink.Options{Addr: addr, User: "root", Password: "test", MaxOpenConns: 4,
+		TargetDB: func(db, table string) string { return "dstdb" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer msink.Close(ctx)
+
+	ddlLog, _ := zap.NewDevelopment()
+	ddlHooks := &DDLHooks{
+		Gate: gate,
+		DiffTarget: func(hctx context.Context, schema, table string) (*TargetDiff, error) {
+			res, err := mysqlsink.DiffTargetTable(hctx, srcDB, msink.DB(), schema, "dstdb", table)
+			if err != nil {
+				return nil, err
+			}
+			return &TargetDiff{AutoStmts: res.WhitelistedStmts(), AllStmts: res.AllStmts(),
+				Whitelisted: res.Whitelisted, Summary: res.Summary}, nil
+		},
+		ApplyTarget: func(hctx context.Context, stmts []string) error {
+			return mysqlsink.ApplyTargetDDL(hctx, msink.DB(), stmts, 30*time.Second)
+		},
+		// 与 cmd components 装配同构：按规则解析目标库名拼镜像语句
+		TruncateTarget: func(hctx context.Context, schema, table string) error {
+			stmt := fmt.Sprintf("TRUNCATE TABLE `%s`.`%s`", "dstdb", table)
+			tctx, tcancel := context.WithTimeout(hctx, 30*time.Second)
+			defer tcancel()
+			_, err := msink.DB().ExecContext(tctx, stmt)
+			return err
+		},
+	}
+
+	pl := New(Options{
+		Source:    newDDLSource(addr),
+		SchemaMgr: schemaMgr, Transformer: tr, Sink: msink, Store: &e2eStore{}, Rules: rules,
+		DDLHooks: ddlHooks,
+		Workers:  2, BatchSize: 5, FlushInterval: 50 * time.Millisecond, SaveInterval: 200 * time.Millisecond,
+		NodeID: "ddl-autoall-test", DrainTimeout: 10 * time.Second,
+		ExcludeSchemas: []string{"mysql", "sys", "information_schema", "performance_schema"},
+		Log:            ddlLog,
+	})
+	runCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() { runErr <- pl.Run(runCtx, model.Position{Name: file, Pos: pos}, nil) }()
+
+	// ① 基线写入
+	if _, err := srcDB.ExecContext(ctx, "INSERT INTO srcdb.t_all (id,name) VALUES (1,'a'),(2,'b')"); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(t, ctx, srcDB, "SELECT COUNT(*) FROM dstdb.t_all", 2, 30*time.Second)
+
+	// ② 白名单外（DROP COLUMN）：auto_all 不挂起直接全量对账——目标列消失
+	if _, err := admin.ExecContext(ctx, "ALTER TABLE srcdb.t_all DROP COLUMN name"); err != nil {
+		t.Fatal(err)
+	}
+	waitColumnGone(t, ctx, srcDB, "dstdb", "t_all", "name", 60*time.Second)
+	waitNoPending(t, ctx, gate, "srcdb", "t_all", 3*time.Second) // 全程零挂起
+
+	// ③ 行事件按新列集持续流动（删列后写入照常落目标）
+	if _, err := srcDB.ExecContext(ctx, "INSERT INTO srcdb.t_all (id) VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(t, ctx, srcDB, "SELECT COUNT(*) FROM dstdb.t_all", 3, 30*time.Second)
+
+	// ④ TRUNCATE：auto_all 自动镜像清空目标（无 pending、无审批）
+	if _, err := admin.ExecContext(ctx, "TRUNCATE TABLE srcdb.t_all"); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(t, ctx, srcDB, "SELECT COUNT(*) FROM dstdb.t_all", 0, 30*time.Second)
+	waitNoPending(t, ctx, gate, "srcdb", "t_all", 3*time.Second)
+
+	stop()
+	select {
+	case <-runErr:
+	case <-time.After(20 * time.Second):
+		t.Fatal("管线未退出")
 	}
 }

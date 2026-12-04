@@ -17,7 +17,7 @@ export interface TableDraft {
 /** 编辑器草稿：单个规则组。 */
 export interface GroupDraft {
   schema: string
-  ddlPolicy: 'auto' | 'pause' | 'ignore'
+  ddlPolicy: 'auto' | 'auto_all' | 'pause' | 'ignore'
   targetDatabase: string
   sinks: { mysql: boolean; kafka: boolean; rocketmq: boolean }
   tables: TableDraft[]
@@ -168,8 +168,8 @@ export function formatMask(
     .join(', ')
 }
 
-function normalizePolicy(policy?: string): 'auto' | 'pause' | 'ignore' {
-  if (policy === 'auto' || policy === 'ignore') return policy
+function normalizePolicy(policy?: string): 'auto' | 'auto_all' | 'pause' | 'ignore' {
+  if (policy === 'auto' || policy === 'auto_all' || policy === 'ignore') return policy
   return 'pause'
 }
 

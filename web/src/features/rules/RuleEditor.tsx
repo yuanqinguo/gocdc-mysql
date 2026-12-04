@@ -11,7 +11,8 @@ import { diffSummaryText, draftFromRules, payloadFromDraft, validateDraft } from
 import type { GroupDraft } from './ruleDraft'
 
 const policyOptions = [
-  { value: 'auto', label: 'auto（白名单 DDL 自动执行）' },
+  { value: 'auto', label: 'auto（安全白名单自动执行，白名单外转审批）' },
+  { value: 'auto_all', label: 'auto_all（全自动：全部对账执行+TRUNCATE 自动镜像，无审批）' },
   { value: 'pause', label: 'pause（DDL 暂停待审批）' },
   { value: 'ignore', label: 'ignore（DDL 不同步）' },
 ]

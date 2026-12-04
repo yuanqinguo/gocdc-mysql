@@ -48,7 +48,7 @@ sources:
       # 未列入的表不同步。表级可选 target_database/exclude_columns/mask_columns。
       - schema: shop
         sinks: {mysql: true} # 至少一个下游；声明 mysql 须启用 targets.mysql
-        ddl_policy: auto # auto | pause | ignore
+        ddl_policy: auto # auto | auto_all | pause | ignore
         target_database: shop # ddl_sync=true 必须显式（禁止同名回退：防 schema
         # 改动连带在错误的目标库建表）；显式同名 = 与历史行为一致
         tables:

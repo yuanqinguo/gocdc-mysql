@@ -64,6 +64,10 @@
   切换间隙丢失不可恢复——强烈建议 GTID。
 
 ## 5. DDL 挂起处理（ddl_policy=pause / 白名单外）
+> `ddl_policy: auto_all`（全自动档，2026-12-04）不产生挂起：全部对账语句自动执行、
+> TRUNCATE 自动镜像清空目标表（执行器未装配降级 pause）——本节流程仅适用
+> `pause`/`auto`（白名单外）。代价：源端误删列/误清表无审批闸门直接镜像。
+
 1. 告警 `gocdc_pipeline_paused{reason="ddl"}=1`；Web `GET /api/v1/ddl-events` 查看 SQL
    与差异明细（note 列出全部待执行对账语句及分类）。
 2. 评估：approve = **系统自动在目标库执行全部对账变更**（含删列/改名/类型变更/

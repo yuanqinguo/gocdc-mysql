@@ -102,6 +102,8 @@
 | DDL-15 | **位点回拨重放窗口跨 ADD COLUMN**（2026-11-28）：历史行像缺尾列 × 新 schema，NOT NULL 默认值列 | **列默认值优先补值**（显式默认→NOT NULL 隐式默认→策略兜底；CURRENT_TIMESTAMP 按事件 Ts 还原=重放幂等；表达式默认拒解析；补值不豁免脱敏/exclude）——NOT NULL 列不再补 NULL，**Error 1048 结构性消除**；计数 action=default；fail_event 仍上抛（ADV-13 不变） | L1+L2 | TestRow_ShortRowColumnDefaultBackfill + TestIntegrationMySQLLoader（真库默认值形态 loader→transform 联动断言） | ✅ |
 | DDL-16 | **skip 后 1054 熔断根治**（2026-12-01 F-3）：skip=目标保旧结构，但到达时无条件刷缓存 → meta=源新结构、目标缺列 → 下一条行 upsert Error 1054 不可重试熔断（E3 无 skip 后 DML 探针漏检） | 修复=刷新时机纪律（到达不刷，ignore 出口/auto apply 循环/approve 循环各刷）+ **sink 缺列投影降级**（1054 → 按目标现存列集重试，丢弃列 EventsFailed{reason=target_column_degraded} 计数，主键寻址不受影响，目标补列后新事件完整落库）；回归=两刷新纪律单测 + 真库降级集成 | L1+L2+L3 | TestHandleDDL_SkipDoesNotRefreshSchemaCache / TestHandleDDL_IgnoreRefreshesSchemaCache / TestIntegrationSinkTargetColumnDegradation + F2-7 | ✅ |
 
+| DDL-17 | **auto_all 全自动档**（2026-12-04）：`ddl_policy: auto_all`——白名单外 DDL（删列/改名/类型变更）免审批直接全量对账执行；TRUNCATE 自动镜像清空目标（执行器未装配降级 pause 挂起）；`auto` 语义显式化=白名单自动+白名单外转审批（行为不变，文档/UI 文案诚实化） | 真库 E2E：DROP COLUMN 不产生 pending、目标列消失、行事件按新列集续流；TRUNCATE 目标清零全程零审批；执行器缺失走 pause 降级 note | L1+L2 | TestHandleDDL_AutoAllAppliesAllStatements / TestHandleDDL_AutoAllTruncateMirror / TestHandleDDL_AutoAllTruncateNoExecutorDegradesPause / TestIntegrationDDLAutoAll | ✅ |
+
 ## 5. 启动/配置（BOOT/CFG）
 
 | ID | 场景 | 预期 | 层级 | 自动化 | 状态 |

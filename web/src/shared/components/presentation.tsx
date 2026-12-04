@@ -26,7 +26,7 @@ export function SinkTag({ label, enabled, title }: { label: string; enabled: boo
   return <Chip tone={enabled ? 'ok' : 'muted'} dot={enabled} title={title}>{label}</Chip>
 }
 
-const POLICY_LABELS: Record<string, string> = { pause: '暂停等待', auto: '自动执行', ignore: '忽略' }
+const POLICY_LABELS: Record<string, string> = { pause: '暂停等待', auto: '自动执行', auto_all: '全自动', ignore: '忽略' }
 
 /** DDL 策略枚举的中文展示名（未知值原样显示）。 */
 export function policyLabel(policy?: string) {
@@ -35,7 +35,7 @@ export function policyLabel(policy?: string) {
 
 export function PolicyChip({ policy }: { policy?: string }) {
   const value = policy || 'pause'
-  const tone: ChipTone = value === 'auto' ? 'ok' : value === 'pause' ? 'warn' : value === 'ignore' ? 'muted' : 'info'
+  const tone: ChipTone = value === 'auto' || value === 'auto_all' ? 'ok' : value === 'pause' ? 'warn' : value === 'ignore' ? 'muted' : 'info'
   return <Chip tone={tone}>{policyLabel(policy)}</Chip>
 }
 

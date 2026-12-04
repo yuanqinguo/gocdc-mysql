@@ -311,6 +311,24 @@ func TestValidate_TableDriven(t *testing.T) {
 	}
 }
 
+// TestValidate_DDLPolicyEnum ddl_policy 四档枚举（2026-12-04 新增 auto_all 全自动档）。
+func TestValidate_DDLPolicyEnum(t *testing.T) {
+	for _, p := range []string{"auto", "auto_all", "pause", "ignore"} {
+		c := validConfig()
+		c.Sources[0].Rules[0].DDLPolicy = p
+		ApplyDefaults(&c)
+		if errs := Validate(&c, "c1"); len(errs) != 0 {
+			t.Fatalf("ddl_policy=%s 应合法:\n%v", p, errs)
+		}
+	}
+	c := validConfig()
+	c.Sources[0].Rules[0].DDLPolicy = "autoeverything"
+	ApplyDefaults(&c)
+	if errs := Validate(&c, "c1"); len(errs) == 0 {
+		t.Fatal("ddl_policy=autoeverything 应被拒（须为 auto|auto_all|pause|ignore）")
+	}
+}
+
 // TestValidate_GroupDefaults 组形态默认值：组级 ddl_policy 省略 → pause 安全默认。
 func TestValidate_GroupDefaults(t *testing.T) {
 	c := validConfig()

@@ -293,9 +293,9 @@ func validateSourceSpec(spec *SourceSpec, prefix string, errf func(string, ...an
 			r.DDLPolicy = "pause" // 安全默认（08/16 修订）
 		}
 		switch r.DDLPolicy {
-		case "auto", "pause", "ignore":
+		case "auto", "auto_all", "pause", "ignore":
 		default:
-			errf("%s.ddl_policy=%q 须为 auto|pause|ignore", path, r.DDLPolicy)
+			errf("%s.ddl_policy=%q 须为 auto|auto_all|pause|ignore", path, r.DDLPolicy)
 		}
 		if r.TargetDatabase != "" && !schemaRe.MatchString(r.TargetDatabase) {
 			errf("%s.target_database=%q 含非法字符（库名允许点，如 edu.mall.merge；禁止空白/反引号/路径符）", path, r.TargetDatabase)

@@ -42,6 +42,15 @@ describe('draftFromRules', () => {
     // 省略 ddl_policy → pause 安全默认
     expect(draft[0]!.ddlPolicy).toBe('pause')
   })
+
+  it('auto_all 全自动档透传（服务端已存值不被归一成 pause——有损改写防护）', () => {
+    const draft = draftFromRules([
+      { schema: 'db2', sinks: { mysql: true }, ddl_policy: 'auto_all', tables: [{ table: 't2', do_stock: true, order_by_column: 'id' }] },
+    ])
+    expect(draft[0]!.ddlPolicy).toBe('auto_all')
+    const payload = payloadFromDraft(draft)
+    expect(payload[0]!.ddl_policy).toBe('auto_all')
+  })
 })
 
 describe('payloadFromDraft', () => {

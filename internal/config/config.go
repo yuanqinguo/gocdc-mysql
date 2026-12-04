@@ -354,7 +354,8 @@ type Rule struct {
 
 	// Sinks 组级下游开关（必填，至少启用一个；整组统一，表级不可配）。
 	Sinks *RuleSinks `json:"sinks"`
-	// DDLPolicy 组级 DDL 策略：auto | pause | ignore（08 §2）；省略 = pause（安全默认）。
+	// DDLPolicy 组级 DDL 策略：auto | auto_all | pause | ignore（08 §2）；省略 = pause（安全默认）。
+	// auto = 白名单自动+白名单外转审批；auto_all = 全自动（全部对账执行+TRUNCATE 自动镜像，无审批）。
 	DDLPolicy string `json:"ddl_policy,omitempty"`
 	// TargetDatabase 组级默认目标库（05 §5.1.1）：空 = targets.mysql.target_database
 	// （再空 = 与源库同名）；表级可按表覆盖；表名不可改。

@@ -247,7 +247,7 @@ rules:
 |------|------|----------|
 | `schema` | 组 | 源库名（允许点） |
 | `sinks` | 组 | 至少启用一个下游；整组统一 |
-| `ddl_policy` | 组 | `pause`（默认，DDL 挂起等 Web 审批）/ `auto`（白名单 DDL 自动同步：加列/varchar 扩容/注释）/ `ignore` |
+| `ddl_policy` | 组 | `pause`（默认，DDL 挂起等 Web 审批）/ `auto`（白名单自动同步：加列/varchar 扩容/注释；白名单外转审批——并非全自动）/ `auto_all`（全自动：全部对账执行 + TRUNCATE 自动镜像清空目标表，无审批；源端误删列/误清表直接镜像）/ `ignore` |
 | `target_database` | 组/表 | 目标库覆盖；省略 = targets.mysql.target_database |
 | `table` | 表 | 白名单表名（禁 `*`/通配符） |
 | `do_stock` | 表 | **必填**：true 首次全量快照；false 只增量不快照 |

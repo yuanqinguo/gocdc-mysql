@@ -336,7 +336,8 @@ sources:
     # ── 规则：组形态白名单——哪个库的哪些表写到哪些下游（详见 §6）──
     rules:
       - schema: edu.mall.admin      # 一组一库
-        ddl_policy: auto            # 组级：auto | pause | ignore；省略 = pause
+        ddl_policy: auto            # 组级：auto | auto_all | pause | ignore；省略 = pause
+                            # auto_all = 全自动（全部对账执行+TRUNCATE 自动镜像，无审批）
         sinks: { mysql: true, kafka: true }
         tables:                     # 白名单：未列入的表（含未来新表）不同步
           - { table: admin_user, order_by_column: id, do_stock: true,

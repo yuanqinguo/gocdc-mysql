@@ -134,7 +134,7 @@ sources:                           # 统一 sources[]：单源=数组一条；�
     rules:
       # 组形态白名单（唯一形态）：一组一库；未列入 tables 的表（含未来新表）不同步
       - schema: edu.mall.admin
-        ddl_policy: auto           # auto | pause | ignore（见 08）；省略 = pause（安全默认）
+        ddl_policy: auto           # auto | auto_all | pause | ignore（见 08）；省略 = pause（安全默认）
         sinks: { mysql: true, kafka: true }
                                    # bool 简写；需覆盖 topic/tag 时写对象：
                                    # kafka: {enabled: true, topic: "cdc.custom"}；MySQL sink 配 topic/tag 拒绝

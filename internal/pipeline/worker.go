@@ -402,7 +402,7 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 	// TRUNCATE 拦截（2026-11-10 review + 用户纠偏）：结构 diff 恒为空（清数据不改
 	// 结构）→ auto 会静默 ack 而目标数据永远留存 = 静默分歧；且 TRUNCATE 不产生
 	// 行事件（被清的行永无 DELETE）、自增重置后新行主键复用 → skip/放行都必然
-	// 永久分歧。一律挂起人工决策：
+	// 永久分歧。auto_all：自动镜像（见 autoAllTruncate）；其余挂起人工决策：
 	//   approve = 系统在目标端执行 TRUNCATE 镜像（人工确认镜像源端清空）；
 	//   skip    = 保守选择，目标保留旧数据副本（如源库误清时），差异人工处理。
 	if uq := strings.ToUpper(strings.TrimSpace(u.Query)); strings.HasPrefix(uq, "TRUNCATE") && policy != "ignore" {
@@ -411,6 +411,9 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 			Schema: schemaName, Table: tableName,
 			SQL: u.Query, Position: fmt.Sprintf("%s:%d", u.Pos.Name, u.Pos.Pos),
 			Policy: policy, Source: w.sourceID,
+		}
+		if policy == "auto_all" {
+			return w.autoAllTruncate(ctx, u, rec0, schemaName, tableName)
 		}
 		return w.pauseOnDDL(ctx, u, rec0, schemaName, tableName,
 			"TRUNCATE：approve=系统同步清空目标表数据（镜像源端）；skip=目标保留旧数据副本（永久差异，人工处理）")
@@ -436,18 +439,27 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 		w.ack(u.Seq)
 		return nil
 
-	case "auto":
+	case "auto", "auto_all":
+		// auto     = 安全白名单自动同步：diff 可证明无损的语句（加列/扩容/注释/
+		//            建表）自动执行，白名单外差异转审批——「auto」语义 = 可证明的
+		//            自动做，其余转人工（命名边界见 08 §2）。
+		// auto_all = 全自动档（2026-12-04 用户决策）：信任源端 DDL 全部有意，
+		//            白名单外语句（删列/改名/类型变更…）也全量对账执行，TRUNCATE
+		//            自动镜像（autoAllTruncate），全程无审批。仅建议目标库完全归
+		//            CDC 管、源端 DDL 全部可信的场景——源端误删列/误清表将无审批
+		//            闸门直接镜像到目标。
+		allStmts := policy == "auto_all"
 		hooks := w.ddlHooks
 		if hooks == nil || hooks.DiffTarget == nil || hooks.ApplyTarget == nil {
-			w.log.Warn("ddl_policy=auto 但 ddl_sync 未启用（targets.mysql.ddl_sync=false）→ 降级 pause")
-			return w.pauseOnDDL(ctx, u, rec, schemaName, tableName, "auto 降级：ddl_sync 未启用")
+			w.log.Warn("ddl_policy=" + policy + " 但 ddl_sync 未启用（targets.mysql.ddl_sync=false）→ 降级 pause")
+			return w.pauseOnDDL(ctx, u, rec, schemaName, tableName, policy+" 降级：ddl_sync 未启用")
 		}
 		// 收敛循环（E2E 实证 2026-11-09 两起 1054 熔断的根治）：burst 期间
 		// 源库实时结构持续演进，单次 diff→apply 会把目标库留在中间态、而 meta
 		// 已刷新到终态——间隙行按终态列名 upsert 目标库没有的列即熔断。反复
-		// diff→apply(白名单全量)→refresh 直至 target==live 收敛；收敛不了
-		//（非白名单残差）交 pauseOnDDL 由 approve 全量执行——approve 后同样
-		// target==meta==live，行事件绝对安全。
+		// diff→apply（auto=白名单子集 / auto_all=全量）→refresh 直至 target==live
+		// 收敛；收敛不了（auto 非白名单残差）交 pauseOnDDL 由 approve 全量执行
+		// ——approve 后同样 target==meta==live，行事件绝对安全。
 		converged, gerr := false, error(nil)
 		applied := 0 // 累计执行语句数（审计 note）
 		for i := 0; i < 10; i++ {
@@ -473,13 +485,17 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 				converged = true
 				break // target==live：无事可做（幂等重放/已被先前决策对齐）
 			}
-			if !diff.Whitelisted {
+			if !allStmts && !diff.Whitelisted {
 				return w.pauseOnDDL(ctx, u, rec, schemaName, tableName, "白名单外差异: "+diff.Summary)
 			}
-			if err := hooks.ApplyTarget(ctx, diff.AutoStmts); err != nil {
+			stmts := diff.AutoStmts
+			if allStmts {
+				stmts = diff.AllStmts // 全自动档：白名单外语句一并执行（信任源端）
+			}
+			if err := hooks.ApplyTarget(ctx, stmts); err != nil {
 				return fmt.Errorf("pipeline: 目标 DDL 执行失败 %s.%s（pause 人工处理）: %w", schemaName, tableName, err)
 			}
-			applied += len(diff.AutoStmts)
+			applied += len(stmts)
 			// 对账推进目标库后原子刷新行结构缓存：meta 跟上 live，间隙行按
 			// 终态列名寻址（追加式变更位置对齐正确；目标库恒 ⊇ 写入列集）
 			if _, rerr := w.schemaMgr.Refresh(ctx, schemaName, tableName); rerr != nil {
@@ -499,8 +515,12 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 				zap.String("schema", schemaName), zap.String("table", tableName))
 			return w.pauseOnDDL(ctx, u, rec, schemaName, tableName, "DDL 收敛循环超限（源库持续变更）")
 		}
+		label := "白名单"
+		if allStmts {
+			label = "全量对账"
+		}
 		w.recordDDL(ctx, rec, DecisionSynced,
-			fmt.Sprintf("auto 白名单同步（收敛，执行 %d 条）", applied))
+			fmt.Sprintf("%s %s同步（收敛，执行 %d 条）", policy, label, applied))
 		w.log.Info("DDL 自动同步完成（target==live 收敛）",
 			zap.String("schema", schemaName), zap.String("table", tableName))
 		if w.forceSave != nil {
@@ -512,6 +532,34 @@ func (w *Worker) handleDDL(ctx context.Context, u *EventUnit) error {
 	default:
 		return w.pauseOnDDL(ctx, u, rec, schemaName, tableName, "ddl_policy=pause")
 	}
+}
+
+// autoAllTruncate auto_all 的 TRUNCATE 处理：全自动档唯一自动执行的数据面操作。
+// 结构 diff 对数据无感知（收敛循环必得「无差异」而空转），数据面镜像必须显式
+// 执行目标端 TRUNCATE——复用 approve 镜像同一钩子（TruncateTarget，按规则解析
+// 目标库名，target_database≠源库名也正确落位）。执行器未装配（ddl_sync=false /
+// 纯 MQ 下游）→ 降级 pause 绝不静默放行：TRUNCATE 无行事件且自增重置，放行 =
+// 永久分歧且不可收敛（2026-11-10 静默吞 TRUNCATE 的教训）。
+// 重放幂等：镜像成功后位点未及保存即崩溃 → 重放再镜像一次（重放窗口内的行事件
+// 按 binlog 序重新投递补回），最终态收敛。
+func (w *Worker) autoAllTruncate(ctx context.Context, u *EventUnit, rec DDLRecord, schemaName, tableName string) error {
+	if w.ddlHooks == nil || w.ddlHooks.TruncateTarget == nil {
+		w.log.Warn("ddl_policy=auto_all 但目标端 TRUNCATE 执行器未装配（ddl_sync=false / 纯 MQ 下游）→ 降级 pause")
+		return w.pauseOnDDL(ctx, u, rec, schemaName, tableName,
+			"auto_all 降级：目标端 TRUNCATE 执行器未装配（数据面镜像无人执行）")
+	}
+	if terr := w.ddlHooks.TruncateTarget(ctx, schemaName, tableName); terr != nil {
+		return fmt.Errorf("pipeline: 目标端 TRUNCATE 镜像执行失败 %s.%s（人工清空目标表后重启，重放按幂等镜像收敛）: %w",
+			schemaName, tableName, terr)
+	}
+	w.recordDDL(ctx, rec, DecisionSynced, "auto_all 自动镜像 TRUNCATE（目标端数据已同步清空）")
+	w.log.Info("DDL auto_all：目标端已同步 TRUNCATE（数据镜像）",
+		zap.String("schema", schemaName), zap.String("table", tableName))
+	if w.forceSave != nil {
+		w.forceSave()
+	}
+	w.ack(u.Seq)
+	return nil
 }
 
 func (w *Worker) recordDDL(ctx context.Context, rec DDLRecord, status, note string) {
