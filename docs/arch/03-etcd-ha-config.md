@@ -77,6 +77,9 @@ pipeline:                          # 集群级默认模板（源级同名段逐�
   on_convert_error: "null"         # 值转换失败策略（04 §7）：null|zero|fail_event
   decimal_as: string               # DECIMAL 承载（04 §7）：string|float
   zero_datetime_as: "null"         # 零日期策略（04 §7）：null|string
+  auto_apply_config: false         # 配置自动应用（显式 true 才开）：轮询配置 key（5s），
+                                   # 更新+预校验通过 → 自动优雅重启滚动应用（follower 先
+                                   # leader 后）；默认关（裸进程部署会静默停），file 形态无效
 
 sources:                           # 统一 sources[]：单源=数组一条；多源追加条目
   - id: main                       # 源标识（位点子树/指标 label/API 路径共用）

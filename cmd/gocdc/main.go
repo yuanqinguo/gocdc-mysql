@@ -176,6 +176,25 @@ func run(opts *options) error {
 	// ⑦ admin API（依赖注入；stop 注入 = apply-restart 复用 SIGTERM 同链路）
 	webDeps := buildAdminDeps(st, cfg, cfgKey, cfgKV, coord, rt, stop)
 
+	// ⑦b 配置自动应用（pipeline.auto_apply_config，显式 true 才开启；依赖 ⑦ 的
+	// ConfigStore——仅 etcd 配置中心形态装配，file 形态告警不启用）。roleFn 在
+	// 下方 HA 分支补挂 elector 角色：follower 先 leader 后滚动（单节点保持
+	// single，视同 follower 时序）。
+	roleFn := func() string { return "single" }
+	if cfg.Pipeline.AutoApplyConfigOn() {
+		if webDeps.ConfigStore == nil {
+			logging.L().Warn("pipeline.auto_apply_config=true 但当前为 file 配置形态（无配置中心可轮询），配置自动应用不生效——配置更新请手动重启")
+		} else {
+			ap := newConfigAutoApplier(webDeps.ConfigStore, cfg.Cluster, func() string { return roleFn() },
+				loadFromRawValidator(cfg.Cluster), func(reason string) {
+					logging.L().Warn("配置自动应用：优雅停机开始（与 SIGTERM 同链路）——排空+位点终值+resign 后退出，等编排拉起",
+						zap.String("reason", reason))
+					stop()
+				})
+			go ap.run(ctx)
+		}
+	}
+
 	var runErr error
 	if cfg.HA.ClusterEnabled() {
 		el := electorf.New(cli, electorf.Options{
@@ -187,6 +206,12 @@ func run(opts *options) error {
 		})
 		webDeps.Elector = el
 		webDeps.Resign = func() { el.RequestResign() }
+		roleFn = func() string {
+			if el.Role() == electorf.RoleLeader {
+				return "leader"
+			}
+			return "follower"
+		}
 		if closeWeb := startAdminServer(cfg, webDeps, stop); closeWeb != nil {
 			defer closeWeb()
 		}

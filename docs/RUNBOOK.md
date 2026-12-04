@@ -43,7 +43,9 @@
    `/gocdc/{cluster}/config`）。
 3. 重启（配置不热更；Web 保存成功后可直接「应用并重启」=
    `POST /api/v1/config/apply-restart?confirm=true`，优雅排空+位点终值+resign
-   后退出，由编排拉起）。
+   后退出，由编排拉起）。**自动替代**：`pipeline.auto_apply_config: true` 时
+   节点自动检测配置中心更新（5s 轮询）并优雅重启应用（follower 先 leader 后
+   滚动；新正文预校验不过不重启，告警留痕）——编排化部署建议开启，见 §9.1-2b。
 4. 生效链：启动对账对目标缺表自动建表（见下）→ 新表无 stock 标记 → 自动全量 →
    增量接管。
 
@@ -126,6 +128,16 @@ sink 配置变更 + 暂停 → 切换 → 恢复。位点不受影响。
    集群共享同一份配置正文（同一组 Web 凭据）。单节点部署 = 仅重启本节点。
    手工等价操作仍是逐节点 `POST /api/v1/config/apply-restart`（顺序错无数据
    风险，只浪费一轮）。
+2b. **配置自动应用（`pipeline.auto_apply_config: true`，默认关）**：开启后无需
+   手动重启——各节点轮询配置中心 key 的 ModRevision（5s），检测到更新（≠ 进程
+   启动基线）且新正文过 LoadFromRaw 全链预校验后自动走 apply-restart 同链路
+   （排空+位点终值+resign，exit 0 交编排拉起），follower 先 leader 后（leader
+   延时 20s 等 follower 选主窗口）自动滚动。三道防呆：安定窗口去抖（连续编辑
+   只认最终态，窗口内回滚不重启）；预校验不过不重启（防直写 etcd 的坏正文把
+   集群打进重启循环，告警留痕，修复后新 revision 再次触发）；同一 revision 只
+   处理一次。默认关的原因：自动重启依赖编排层拉起（k8s/compose restart 策略），
+   裸进程部署一次配置写入即静默停——编排化部署建议显式 true；file 形态无配置
+   中心可轮询，配置无效（装配告警）。
 3. 新增源 = 配置加一项 + 重启：新源首启自动全量，其余源照常（各源独立全量，
    不存在「等最慢源」屏障）。**Web 编辑只覆盖既有源的 rules 段**；加源/改
    source/target 连接仍走 etcdctl/配置文件（编辑端点对 file 形态显式 409）。

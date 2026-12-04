@@ -50,6 +50,10 @@ pipeline:
   batch_size: 500
   flush_interval_ms: 200
   position_save_interval_ms: 3000
+  # auto_apply_config: true       # 配置自动应用：etcd 配置中心形态下检测到配置更新
+  #                               # 自动优雅重启滚动应用（follower 先 leader 后）。
+  #                               # 默认关——裸进程部署会静默停；编排化部署（compose
+  #                               # restart 策略）建议开。file 形态无效
 observability:
   metrics_addr: ":9595"
   web:

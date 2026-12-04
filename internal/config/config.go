@@ -222,7 +222,20 @@ type Pipeline struct {
 	// 空 = 默认 string（无损，推荐）；float 有精度丢失风险，仅兼容旧消费方时用
 	ZeroDatetimeAs string `json:"zero_datetime_as"` // 零日期（0000-00-00…）处理（04 §7）：null | string。
 	// 空 = 默认 null（置 NULL + 计数）；string = 原样字符串透传
+
+	AutoApplyConfig *bool `json:"auto_apply_config,omitempty"` // 配置自动应用（显式 true 才开启，默认关；进程级
+	// 字段，不参与源级 ResolvePipeline 覆盖）：etcd 配置中心形态下节点轮询配置 key
+	// 的 ModRevision（5s），检测到更新且新正文过 LoadFromRaw 全链预校验后自动优雅
+	// 重启以应用新配置（复用 apply-restart / SIGTERM 同链路：排空 + 位点终值落盘 +
+	// resign，exit 0 由编排层拉起），集群自动滚动到新配置（follower 先、leader 后）。
+	// 默认关的原因：自动重启依赖编排层拉起（k8s/compose restart 策略），裸进程部署
+	// 一次配置写入即同步静默停。编排化部署建议显式配 true；关闭时配置更新靠手动
+	// apply-restart / 重启（选主守门仍 fail-closed：旧配置节点不掌舵）。
+	// file 形态无配置中心可轮询，本配置无效（装配时告警）。
 }
+
+// AutoApplyConfigOn 配置自动应用是否开启（nil = 关，显式 true 才开）。
+func (p Pipeline) AutoApplyConfigOn() bool { return p.AutoApplyConfig != nil && *p.AutoApplyConfig }
 
 // Targets 下游目标集合（03 §3.2 设计要点）：同一规则可同时启用多个下游
 // （如 MySQL 直写 + Kafka 分发），规则级 sinks 决定每条规则实际流向哪几个。

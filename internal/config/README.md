@@ -275,6 +275,11 @@ pipeline:
                                     # 空 = null（置 NULL + 计数）。fail_event = 规则 PAUSED + 告警
   decimal_as: string                # DECIMAL 承载：string（无损，默认）| float（有精度风险）
   zero_datetime_as: "null"          # 零日期（0000-00-00…）：null（默认，+计数）| string（原样透传）
+  auto_apply_config: false          # 配置自动应用（显式 true 才开，进程级不参与源级覆盖）：
+                                    # etcd 配置中心形态下轮询配置 key ModRevision（5s），更新且新正文
+                                    # 过全链预校验 → 自动优雅重启（排空+位点终值+resign，编排拉起），
+                                    # follower 先 leader 后滚动。默认关（裸进程部署会静默停）；
+                                    # file 形态无效（装配告警）。关闭时配置更新走手动 apply-restart
 
 # ── 同步源：sources[] 统一形态（单源=数组一条；多源在数组里追加条目）──
 sources:
@@ -520,6 +525,7 @@ mask_columns:
 | `pipeline.on_convert_error` | `null`（枚举 null/zero/fail_event，04 §7） |
 | `pipeline.decimal_as` | `string`（枚举 string/float） |
 | `pipeline.zero_datetime_as` | `null`（枚举 null/string） |
+| `pipeline.auto_apply_config` | `false`（进程级；显式 true 才开，file 形态无效） |
 | `targets.mysql.max_idle_conns` | 5 |
 | `targets.mysql.conn_max_lifetime_min` | 30 |
 | `targets.kafka.send_timeout_ms` / `targets.rocketmq.send_timeout_ms` | 5000 |

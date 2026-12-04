@@ -268,11 +268,13 @@ rules:
               "flush_interval_ms": 200, "position_save_interval_ms": 3000,
               "on_convert_error": "null",   // null|zero|fail_event（值转换失败策略）
               "decimal_as": "string",       // string(推荐，无损)|float
-              "zero_datetime_as": "null" }, // null|string
+              "zero_datetime_as": "null",   // null|string
+              "auto_apply_config": false }, // 显式 true=检测到配置中心更新自动优雅重启（编排化部署建议开）
 "stock":    { "lock_mode": "auto", "chunk_rows": 5000, "throttle_ms": 0, "workers": 4 },
 ```
 
 - `ha.lease_ttl_seconds` ≥2（建议 10）：leader 死亡后接管时延上界 = TTL+10s。
+- `pipeline.auto_apply_config`（默认 false，进程级）：etcd 配置中心形态下节点轮询配置 key（5s），更新且新正文过全链预校验 → 自动优雅重启应用（排空+位点终值+resign，交编排拉起），follower 先 leader 后滚动。默认关的原因：裸进程部署没有编排拉起，一次配置写入即静默停——编排化部署（k8s/compose restart 策略）建议显式 true；关闭时配置更新走手动 apply-restart/重启。file 形态无效（装配告警）。
 - `stock.lock_mode`：`auto`（按权限探测）| `ftwrl` | `backup` | `none`（无锁必须显式声明）。
 - `observability.web`：HTTP Basic 单凭据；`auth_disabled: true` 显式裸奔（内网）时凭据可空。
 
