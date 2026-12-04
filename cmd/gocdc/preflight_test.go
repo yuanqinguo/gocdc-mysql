@@ -32,7 +32,7 @@ func testRules() []config.Rule {
 // TestFindTableRule 大小写不敏感定位（与白名单 ci 口径一致）。
 func TestFindTableRule(t *testing.T) {
 	rules := testRules()
-	group, tb, ok := findTableRule(rules, "mybiz.ADMIN", "Users")
+	group, tb, ok := findTableRule(rules, "MYBIZ.ADMIN", "Users")
 	if !ok || group.Schema != "mybiz.admin" || tb.Table != "users" {
 		t.Fatalf("定位失败: %v %+v %v", ok, tb, group)
 	}
