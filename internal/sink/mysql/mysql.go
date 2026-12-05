@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	gomysql "github.com/go-sql-driver/mysql"
 	_ "github.com/go-sql-driver/mysql"
+	gomysql "github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
 
 	"gocdc/internal/logging"
@@ -27,7 +27,7 @@ type Options struct {
 	MaxOpenConns    int    // 必填 ≥1（配置校验强制）
 	MaxIdleConns    int    // 0 = 5
 	ConnMaxLifetime time.Duration
-	TxChunkRows     int    // 0 = 500：单语句最大行数
+	TxChunkRows     int // 0 = 500：单语句最大行数
 	Metrics         *metrics.Metrics
 	SourceID        string // 指标 source label + envelope source 字段（多源；空 = 单源/测试）
 
@@ -120,6 +120,7 @@ type run struct {
 	pkCols                    []string // delete/pkChange：主键列序
 	olds                      [][]any  // delete/pkChange：旧主键元组
 	nInsert, nUpdate, nDelete int      // 归属事件数（按类型计指标）
+	evIDs                     []string // 段内事件样例（cap 8；失败时入错误文本供定位行）
 }
 
 // Send 批量写入（05 §5.3）：
@@ -148,6 +149,9 @@ func (s *Sink) Send(ctx context.Context, batch []*model.Event) error {
 			(k == runPkChange && len(cur.rows) >= s.chunkRows) {
 			flush()
 			cur = &run{kind: k, db: db, table: table, cols: cols, pkCols: pkCols}
+		}
+		if len(cur.evIDs) < 8 {
+			cur.evIDs = append(cur.evIDs, ev.EventID)
 		}
 		switch ev.Type {
 		case model.EventInsert:
@@ -369,15 +373,21 @@ func (s *Sink) targetColumns(ctx context.Context, db, table string) ([]string, e
 }
 
 // classifyExec 错误分类：可重试原样上抛，不可重试包 ErrPermanent
-// 供 pipeline PAUSED（05 §7：绝不静默跳过）。
+// 供 pipeline PAUSED（05 §7：绝不静默跳过）。段内事件样例（cap 8）入
+// 错误文本——1048/1054 类行级错误 MySQL 不指明行，凭 event_id 可直接
+// 定位源端行与失败值（2026-12-04 生产排查教训）。
 func classifyExec(r *run, err error) error {
 	if err == nil {
 		return nil
 	}
-	if sink.IsRetryable(err) {
-		return fmt.Errorf("mysql sink: %s.%s %s 失败: %w", r.db, r.table, r.kind, err)
+	sample := ""
+	if len(r.evIDs) > 0 {
+		sample = fmt.Sprintf("（事件样例 %s）", strings.Join(r.evIDs, ","))
 	}
-	return sink.Permanent(fmt.Errorf("mysql sink: %s.%s %s 失败: %w", r.db, r.table, r.kind, err))
+	if sink.IsRetryable(err) {
+		return fmt.Errorf("mysql sink: %s.%s %s 失败%s: %w", r.db, r.table, r.kind, sample, err)
+	}
+	return sink.Permanent(fmt.Errorf("mysql sink: %s.%s %s 失败%s: %w", r.db, r.table, r.kind, sample, err))
 }
 
 // upsertRow 从事件后像提取目标列序与值。

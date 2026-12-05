@@ -59,14 +59,21 @@ pause/approve 全量执行），保证行事件处理时 meta==target==live 三�
 类型）：整型家族（含窄整型 int8/16/32）↔decimal/float/string/bytes、带小数点
 文本→int（四舍五入，MySQL 隐式转换语义）。
 
-**已知限制（语句级 schema 演进专项解决）**：DDL 间隔小于管线处理时延（毫秒级
-burst）**且**含中间位置列变更（`AFTER`/`FIRST` 加列、或其后的删列/改名重排）
-时，间隙行按终态列名位置对齐会错位——字符串落进数值列 → on_convert_error 置
-null → NOT NULL 列 1048 熔断（可见暂停，非静默；恢复见 RUNBOOK §5）。追加式
-加列/改名/类型变更的 burst 已全场景安全（E2E 27 断言 + 集成回归覆盖）。运维
-规避：DDL 逐条间隔执行（>1s）或 burst 内避免 `AFTER`/`FIRST`。该 1048 限定于
-**中间位置错位**；位点回拨重放窗口的尾部加列缺列已于 2026-11-28 改为列默认值
-优先补值（04 §7）——NOT NULL 列不再补 NULL，重放自愈。
+**中间位置漂移守卫（2026-12-04，根治 1048 事故族）**：此前 DDL 间隔小于管线
+处理时延（毫秒级 burst）且含中间位置列变更（`AFTER`/`FIRST` 加列、或其后的
+删列/改名重排）时，间隙行按位置 zip 会整体错位——类型兼容的列**静默写错值**，
+不兼容的列转换失败 → on_convert_error 置 null → NOT NULL 列 1048 熔断（
+edu.boat.merge.live create_at/create_by 生产实证，复现测试 drift_repro_test.go）。
+现 transform 增加漂移守卫：每个行事件携带其 TABLE_MAP 的逐列类型字节
+（MINIMAL 元数据必有），与缓存 meta 按**类型族**逐列比对——可定位的单簇加/
+删列**自动重对齐**（漂移列按默认值补值或丢弃、其余列复位、全列复验匹配才放
+行，计数 `column="<realigned>"` + 每表首见 warn）；**不可验证的漂移**（多簇
+错位等）显式拦停 `schema_drift_unverifiable` → PAUSED（恢复见 RUNBOOK §5）。
+等长单列类型变更保持 2026-11-09 值域兼容语义（族不匹配仅计数可见，不拦停）。
+**残余（文档化）**：同类型族内的换序/移位类型指纹相同，守卫不可见——彻底关
+闭需源库 `binlog_row_metadata=FULL` 按列名对齐（DBA 参数，独立事项）。运维
+规避依旧建议：DDL 逐条间隔执行（>1s）。位点回拨重放窗口的尾部加列缺列已于
+2026-11-28 改为列默认值优先补值（04 §7）——重放自愈。
 
 **2026-11-10 二轮 review 补强（E2E 第二套件 32 断言验证）**：
 - 主键变更 DROP+ADD 合并为**单条原子 ALTER**（分开执行对 AUTO_INCREMENT 列报

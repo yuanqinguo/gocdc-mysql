@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.uber.org/zap"
+
 	"gocdc/internal/model"
 )
 
@@ -134,9 +136,16 @@ func (t *Transformer) convertValue(meta *model.TableMeta, col *model.Column, v a
 }
 
 // fail 统一处置转换失败（04 §7 on_convert_error 三策略）：
-// 计数指标 → 按策略返回零值/nil 或上抛 fail_event 错误。
+// 计数指标 + 每列首见 warn → 按策略返回零值/nil 或上抛 fail_event 错误。
+// （2026-12-04 补日志：null/zero 降级此前只进计数，值转换失败在目标端以
+// 1048 形态暴露时无从定位——warn 带列与原因，一次日志定位整类问题。）
 func (t *Transformer) fail(meta *model.TableMeta, col *model.Column, cat, reason string, cause error) (any, error) {
 	t.countError(meta, col.Name, t.opts.OnConvertError)
+	t.warnOnce("convert:"+meta.Schema+"."+meta.Table+"."+col.Name+":"+reason,
+		"值转换失败已按策略降级（NOT NULL 列的 nil 将在目标端被拒写）——核对源数据与该列类型变更时间线",
+		zap.String("db", meta.Schema), zap.String("table", meta.Table),
+		zap.String("column", col.Name), zap.String("reason", reason),
+		zap.Error(cause))
 	ce := &ConvertError{
 		Schema: meta.Schema, Table: meta.Table, Column: col.Name,
 		Category: cat, Reason: reason, Strategy: t.opts.OnConvertError, Err: cause,
@@ -670,6 +679,10 @@ func (t *Transformer) zeroDatePolicy(meta *model.TableMeta, col *model.Column, c
 		return zero, nil
 	}
 	t.countError(meta, col.Name, "zero_date") // 独立计数口径：零日期不算转换错误但需可见
+	t.warnOnce("zero_date:"+meta.Schema+"."+meta.Table+"."+col.Name,
+		"零日期已按 zero_datetime_as=null 降级为 NULL（NOT NULL 列将在目标端被拒写）——源端该列存在 '0000-00-00' 数据（IS NULL 查不出）",
+		zap.String("db", meta.Schema), zap.String("table", meta.Table),
+		zap.String("column", col.Name))
 	return nil, nil
 }
 

@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"gocdc/internal/logging"
 	"gocdc/internal/metrics"
 	"gocdc/internal/model"
@@ -44,8 +46,9 @@ type Options struct {
 type Transformer struct {
 	opts Options
 
-	mu      sync.Mutex
-	maskers map[model.MaskSpec]masker // 脱敏规格 → 算法实例缓存
+	mu       sync.Mutex
+	maskers  map[model.MaskSpec]masker // 脱敏规格 → 算法实例缓存
+	warnSeen map[string]bool           // 首见告警去重键（防漂移窗口/脏数据日志洪泛）
 }
 
 // New 构建转换器（选项缺省值在此统一填平）。
@@ -77,6 +80,11 @@ type RowInput struct {
 
 	Before []any // 前像原始值（UPDATE/DELETE；INSERT 为 nil）
 	After  []any // 后像原始值（INSERT/UPDATE；DELETE 为 nil）
+
+	// RowTypes 行像逐列 binlog 类型字节（RowsEvent.Table.ColumnType，MINIMAL
+	// 必有）。漂移守卫输入（drift.go）：nil = 快照/未知路径，守卫跳过、
+	// 保持历史 zip 语义。
+	RowTypes []byte
 
 	Type      model.EventType
 	Phase     string // 空 = model.PhaseBinlog
@@ -132,12 +140,12 @@ func (t *Transformer) Row(in RowInput) (*model.Event, error) {
 		err           error
 	)
 	if in.Before != nil {
-		if before, err = t.image(meta, rule, masks, in.Before, in.Ts); err != nil {
+		if before, err = t.image(meta, rule, masks, in.Before, in.RowTypes, in.Ts); err != nil {
 			return nil, err
 		}
 	}
 	if in.After != nil {
-		if after, err = t.image(meta, rule, masks, in.After, in.Ts); err != nil {
+		if after, err = t.image(meta, rule, masks, in.After, in.RowTypes, in.Ts); err != nil {
 			return nil, err
 		}
 	}
@@ -180,19 +188,32 @@ func (t *Transformer) Row(in RowInput) (*model.Event, error) {
 // image 转换一幅像（before/after）为列名→已脱敏值 map；
 // exclude 列物理移除（10 §2），主键列永不被 exclude（防御性保留）。
 func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
-	masks map[string]model.MaskSpec, raw []any, eventTs uint64) (map[string]any, error) {
+	masks map[string]model.MaskSpec, raw []any, rowTypes []byte,
+	eventTs uint64) (map[string]any, error) {
 	out := make(map[string]any, len(meta.Columns))
-	if raw != nil && len(raw) > len(meta.Columns) {
-		// 行像比 schema 新（重放中结构漂移竞态）：多余列忽略 + 计数告警——
-		// 列集收敛由 DDL barrier 的 schemaMgr.Refresh 负责，此处不阻塞管线。
+	// 漂移守卫（2026-12-04 生产 1048 事故根治）：行像先按 TABLE_MAP 类型族
+	// 对齐到缓存列位——可定位的中位漂移自动重对齐（漂移列补值/丢弃），不可
+	// 验证的漂移显式拦停（ReasonSchemaDrift → PAUSED），绝不静默 zip。
+	al, aerr := alignRow(meta, raw, rowTypes)
+	if aerr != nil {
+		return nil, aerr
+	}
+	if al.realigned {
+		t.noteRealign(meta)
+	}
+	for _, i := range al.familyMismatches {
+		t.countError(meta, meta.Columns[i].Name, "family_mismatch")
+	}
+	if al.extraDropped > 0 {
+		// 行像比 schema 新（skip 语义 / 重放中结构漂移竞态）：多余列忽略 + 计数。
 		t.countError(meta, "<extra>", t.opts.OnConvertError)
 	}
 	for i := range meta.Columns {
 		col := &meta.Columns[i]
-		if raw != nil && i >= len(raw) {
-			// binlog 行列数与 schema 不符——两类场景：
-			// ① 位点回拨重放窗口：历史行像（DDL 前形态）× 内存中已刷新的新
-			//    schema（时间机器问题——DDL 早已 Settled，结构无法回退）；
+		if !al.present[i] {
+			// 该列无行像值——两类场景：
+			// ① 位点回拨重放窗口 / 中位加列重对齐：漂移列或缺失尾列（时间机器
+			//    问题——DDL 早已 Settled，结构无法回退）；
 			// ② 漂移竞态。补值优先级见 backfill（2026-11-28：列默认值优先，
 			//    修复跨 ADD COLUMN 重放的 1048）；fail_event 策略保持上抛
 			//    （红线=绝不静默——计数告警必发生；无条件 fatal 会让回拨
@@ -225,7 +246,7 @@ func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
 		if isExcluded(rule, col.Name) {
 			continue
 		}
-		v, err := t.convertValue(meta, col, raw[i])
+		v, err := t.convertValue(meta, col, al.vals[i])
 		if err != nil {
 			return nil, err
 		}
@@ -243,6 +264,30 @@ func (t *Transformer) image(meta *model.TableMeta, rule *model.Rule,
 		out[col.Name] = v
 	}
 	return out, nil
+}
+
+// noteRealign 中位漂移重对齐告警：每次计数（指标全量口径）+ 每表首见打
+// warn（漂移窗口内可能连续多行，避免日志洪泛）。
+func (t *Transformer) noteRealign(meta *model.TableMeta) {
+	t.countError(meta, "<realigned>", "realigned")
+	t.warnOnce("realign:"+meta.Schema+"."+meta.Table,
+		"行像与缓存结构漂移：已按类型族自动重对齐（中位加/删列；漂移列按默认值补齐或丢弃）——请核对该表 DDL 时间线与结构缓存同步（RUNBOOK §5-4）",
+		zap.String("db", meta.Schema), zap.String("table", meta.Table))
+}
+
+// warnOnce 每键首见 warn（指标口径全量计数，日志口径每键一次——防脏数据
+// /漂移窗口逐行洪泛）。
+func (t *Transformer) warnOnce(key, msg string, fields ...zap.Field) {
+	t.mu.Lock()
+	if t.warnSeen == nil {
+		t.warnSeen = map[string]bool{}
+	}
+	first := !t.warnSeen[key]
+	t.warnSeen[key] = true
+	t.mu.Unlock()
+	if first {
+		logging.L().Warn(msg, fields...)
+	}
 }
 
 // actionDefault 补值指标 action 标签（gocdc_convert_errors_total 的 action 维度；
@@ -369,7 +414,7 @@ func bitDefault(d string) (uint64, bool) {
 	return out, true
 }
 
-// unquoteLiteral 带引号字面量形态 'it''s' → it's（'' 为转义单引号，与
+// unquoteLiteral 带引号字面量形态 'it”s' → it's（” 为转义单引号，与
 // normalize.parseQuotedList 同规则）。
 func unquoteLiteral(d string) (string, bool) {
 	if len(d) < 2 || d[0] != '\'' || d[len(d)-1] != '\'' {

@@ -410,3 +410,32 @@ GUIDE §9-6。测试增量：cmd 2 单测 + api 2 测试（4+5 分支）+ ddlgen
 语义反转正确：去 AI 变更现走白名单 auto 应用、目标收敛）+ Windows L1 EXIT=0。
 上线剩余：B4 灾备文档+演练、B6 CI 门禁、B7 告警/binlog 对表、B5 影子期（等 CICD 镜像）。
 工作区全部改动仍未提交，等用户指令分批 commit。
+
+**2026-12-04 生产 1048 事故根治：行像×缓存结构漂移守卫（未提交）**：dev 生产 live 表
+upsert 报 Error 1048（create_at/create_by cannot be null），源/目标库均无 NULL——NULL
+是管线自己造的。根因=源端 DDL 中位加列 × 缓存表结构未随行像刷新 × transform 位置
+zip（MINIMAL 无列名）错位 × on_convert_error=null 默认策略：类型兼容的列静默写错值、
+不兼容的列转换失败置 null → 目标端 NOT NULL 约束兜底 1048（即 2026-11-09 记录的
+RUNBOOK §5-4 间隙行已知限制，本次生产实证）。**修复=漂移守卫+可验证自动重对齐**
+（用户拍板「根治但不要大工程」，否决纯拦停与语句级演进）：
+- internal/transform/drift.go（新）：行像按其 TABLE_MAP 逐列类型字节（ColumnType，
+  MINIMAL 必有）与缓存 meta 按 12 类类型族比对。等长全匹配=零拷贝热路径；首个不
+  匹配位 k + 长度差 d 定位单簇加/删列 → 剔除漂移列（缺失侧按列默认值补值=源端
+  ALTER 后旧行真实读值、多余侧丢弃=skip 语义）、其余列按位复位并全列复验——复验
+  不过=不可验证漂移，errDrift 显式拦停（ReasonSchemaDrift，fail_event 语义 →
+  PAUSED），绝不静默 zip；等长单列类型变更保持 2026-11-09 值域容错（仅计数
+  family_mismatch）；尾部加列保持 2026-11-28 补值自愈；快照/生成列等无类型序列
+  形态防御回退历史语义。顺带修掉 skip 策略下中位新列值错写插入点老列的单列污染 bug。
+- transform.go：RowInput.RowTypes（pipeline worker 传 u.Rows.Table.ColumnType）；
+  noteRealign（指标 column="<realigned>" + 每表首见 warn，warnOnce 通用去重）；
+  convert.go fail()/zeroDatePolicy 补每列首见 warn（此前只进计数，null 降级到目标
+  端 1048 才暴露且无从定位）。
+- sink/mysql/mysql.go：run.evIDs（cap 8）入 classifyExec 错误文本「事件样例」——
+  MySQL 行级错误不指明行，凭 event_id 直接定位源端行与失败值。
+- 残余（文档化）：同类型族内换序/移位类型指纹相同守卫不可见，彻底关闭需源库
+  binlog_row_metadata=FULL 列名对齐（DBA 参数，独立事项）。
+- 测试 drift_repro_test.go 八用例（两原事故形态反向断言守卫修正后取真值 + 重放
+  窗口/尾部补值/拦停/等长容错/快照路径/族映射表）。文档 RUNBOOK §5-4 与 arch08
+  同步重写。验证：Windows 全仓 + WSL -race 五包 + WSL -race 集成（PipelineE2E 真实
+  binlog + DDLMultiChangeApprove/DDLPolicies/DDLAutoAll 间隙行）全绿；全量
+  rerun_all.sh 六阶段复跑（本条目写入后执行）。

@@ -242,10 +242,19 @@ func (w *Worker) handleRow(ctx context.Context, u *EventUnit) error {
 func (w *Worker) convertRows(u *EventUnit, meta *model.TableMeta, rule *model.Rule,
 	rows [][]any, step int, evType model.EventType) error {
 
+	// 行像逐列类型字节（TABLE_MAP，MINIMAL 元数据下必有）——transform 漂移
+	// 守卫的比对输入（2026-12-04 生产 1048 事故根治）。Table 缺失（理论不可
+	// 达）防御回退为 nil = 守卫跳过。
+	var rowTypes []byte
+	if u.Rows != nil && u.Rows.Table != nil {
+		rowTypes = u.Rows.Table.ColumnType
+	}
+
 	for i := 0; i < len(rows); i += step {
 		in := transform.RowInput{
 			Meta: meta, Rule: rule,
 			Type:      evType,
+			RowTypes:  rowTypes,
 			EventID:   fmt.Sprintf("%s:%d:%d", u.Pos.Name, u.Pos.Pos, i),
 			Ts:        u.Ts,
 			XID:       u.XID,

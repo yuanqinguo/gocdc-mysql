@@ -12,17 +12,18 @@ var ErrConvert = errors.New("transform: 值转换失败")
 // 转换失败的机器可读原因（ConvertError.Reason 取值；不含原始值——
 // 红线：错误文本禁止携带未脱敏行列值）。
 const (
-	ReasonEnumIndex     = "enum_index_out_of_range" // 枚举索引越界
-	ReasonSetMask       = "set_mask_invalid"        // SET 位掩码无法解析
-	ReasonParseInt      = "parse_int_failed"        // 整型文本解析失败
-	ReasonParseUint     = "parse_uint_failed"       // 无符号整型文本解析失败
-	ReasonParseFloat    = "parse_float_failed"      // 浮点文本解析失败
-	ReasonInvalidJSON   = "json_not_valid_text"     // JSON 列内容不是合法 JSON 文本
-	ReasonUnsupported   = "unsupported_input_type"  // 输入 Go 类型与列类别组合不支持
-	ReasonCharsetBroken = "charset_decode_failed"   // 字符列字节无法按声明字符集解码
-	ReasonColumnCount   = "column_count_mismatch"   // 行列数与表结构不符（DDL 漂移/row image 非 FULL）
-	ReasonNoPrimaryKey  = "no_primary_key"          // 表无主键且规则未配 order_by_column
-	ReasonBadRow        = "row_shape_invalid"       // 像缺失/主键值缺失等行形态错误
+	ReasonEnumIndex     = "enum_index_out_of_range"   // 枚举索引越界
+	ReasonSetMask       = "set_mask_invalid"          // SET 位掩码无法解析
+	ReasonParseInt      = "parse_int_failed"          // 整型文本解析失败
+	ReasonParseUint     = "parse_uint_failed"         // 无符号整型文本解析失败
+	ReasonParseFloat    = "parse_float_failed"        // 浮点文本解析失败
+	ReasonInvalidJSON   = "json_not_valid_text"       // JSON 列内容不是合法 JSON 文本
+	ReasonUnsupported   = "unsupported_input_type"    // 输入 Go 类型与列类别组合不支持
+	ReasonCharsetBroken = "charset_decode_failed"     // 字符列字节无法按声明字符集解码
+	ReasonColumnCount   = "column_count_mismatch"     // 行列数与表结构不符（DDL 漂移/row image 非 FULL）
+	ReasonSchemaDrift   = "schema_drift_unverifiable" // 行像与缓存结构的漂移无法安全重对齐（守卫拦停）
+	ReasonNoPrimaryKey  = "no_primary_key"            // 表无主键且规则未配 order_by_column
+	ReasonBadRow        = "row_shape_invalid"         // 像缺失/主键值缺失等行形态错误
 )
 
 // 包级哨兵错误（包装进 ConvertError.Err）。
