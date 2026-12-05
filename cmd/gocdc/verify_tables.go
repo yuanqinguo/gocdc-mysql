@@ -53,6 +53,7 @@ func verifyTargetTables(ctx context.Context, srcDB *sql.DB, sm *schema.Manager,
 	}
 
 	var errs, warns []string
+	var suggests []string // 列序失配的挪列修复建议（人工在目标端执行后重启）
 	checked := 0
 	autoCreated := 0
 	for _, t := range tables {
@@ -112,6 +113,18 @@ func verifyTargetTables(ctx context.Context, srcDB *sql.DB, sm *schema.Manager,
 
 		res := mysqlsink.VerifyTargetTable(ctx, msink.DB(), targetDB, meta,
 			rule.ExcludeColumns, maskCols, rule.OrderByColumn)
+		// 列序失配且非挂起审批表：附对账引擎生成的挪列修复语句（fail-fast 须
+		// 可直接行动——人工在目标端执行后重启，或等该表下一次 DDL 事件走审批
+		// 全量对账）。挂起审批表不附（approve 后自动对齐）（2026-12-05）。
+		if res.OrderMismatch && !pendingDDL[pkey] {
+			if sugg, serr := mysqlsink.DiffTargetTable(ctx, srcDB, msink.DB(), t.schema, targetDB, t.table); serr == nil {
+				for i := range sugg.Stmts {
+					if sugg.Stmts[i].Kind == mysqlsink.KindMoveColumn {
+						suggests = append(suggests, t.schema+"."+t.table+": "+sugg.Stmts[i].SQL)
+					}
+				}
+			}
+		}
 		if pendingDDL[strings.ToLower(t.schema+"."+t.table)] && len(res.Errors) > 0 {
 			// 挂起审批中的表：结构差异为设计内中间态，降级告警（重放停回审批）
 			for _, e := range res.Errors {
@@ -125,6 +138,9 @@ func verifyTargetTables(ctx context.Context, srcDB *sql.DB, sm *schema.Manager,
 	}
 	for _, w := range warns {
 		fmt.Fprintf(os.Stderr, "目标表告警: %s\n", w)
+	}
+	for _, s := range suggests {
+		fmt.Fprintf(os.Stderr, "列序对齐建议（目标端人工执行后重启，或走该表 DDL 审批对账）: %s\n", s)
 	}
 	if len(errs) > 0 {
 		for i, e := range errs {

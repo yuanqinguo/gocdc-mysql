@@ -13,6 +13,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -267,6 +268,135 @@ CREATE TABLE srcdb.t_new (
 		withNew(config.TableRule{Table: "t_new", OrderByColumn: "id", DoStock: stockPtr(true)}))
 	if len(report.Errors) == 0 || !strings.Contains(report.Errors[0], "不存在") {
 		t.Fatalf("ddl_sync=false 缺表应报错: %+v", report)
+	}
+}
+
+// TestIntegrationVerifyTargetTablesOrderMismatch 列序失配启动核对（2026-12-05
+// 列序收敛闭环）：存量漂移表（目标列序 ≠ 源列序，列集相同）启动 fail-fast；
+// stderr 附对账引擎生成的挪列修复建议；挂起审批表降级告警；人工对齐后放行。
+func TestIntegrationVerifyTargetTablesOrderMismatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	ctr, err := mysql.Run(ctx, envOrCmd("MYSQL_IMAGE", "mysql:8"),
+		mysql.WithDatabase("dstdb"), mysql.WithUsername("root"), mysql.WithPassword("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
+
+	host, err := ctr.Host(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := ctr.MappedPort(ctx, "3306")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := sql.Open("mysql", fmt.Sprintf("root:test@tcp(%s:%s)/?multiStatements=true", host, port.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	waitPingCmd(t, ctx, admin)
+
+	// 源 [id,a,b]；目标手动制造列序漂移（存量部署形态：F-1 之前的加列/手工
+	// 挪列残留）→ [id,b,a]
+	if _, err := admin.ExecContext(ctx, `
+CREATE DATABASE srcdb;
+CREATE TABLE srcdb.t_ord (
+  id bigint NOT NULL,
+  a varchar(16) NOT NULL,
+  b varchar(32) NULL,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB;
+CREATE TABLE dstdb.t_ord LIKE srcdb.t_ord;
+ALTER TABLE dstdb.t_ord MODIFY COLUMN a varchar(16) NOT NULL AFTER b;`); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDB, err := sql.Open("mysql", fmt.Sprintf("root:test@tcp(%s:%s)/", host, port.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcDB.Close()
+	msink, err := mysqlsink.New(mysqlsink.Options{
+		Addr: host + ":" + port.Port(), User: "root", Password: "test",
+		MaxOpenConns: 5, TxChunkRows: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer msink.Close(ctx)
+
+	rules, err := pipeline.CompileRules([]config.Rule{{
+		Schema: "srcdb", DDLPolicy: "auto",
+		Sinks:          &config.RuleSinks{MySQL: config.RuleSink{Enabled: true}},
+		TargetDatabase: "dstdb",
+		Tables:         []config.TableRule{{Table: "t_ord", OrderByColumn: "id", DoStock: stockPtr(true)}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := &config.SourceSpec{
+		ID:     "s1",
+		Source: config.Source{Addr: host + ":" + port.Port(), User: "root", Password: "test",
+			Charset: "utf8mb4", Flavor: "mysql", Timezone: "Asia/Shanghai"},
+		Targets: config.Targets{MySQL: config.MySQLOptions{
+			Enabled: true, Addr: host + ":" + port.Port(), User: "root", Password: "test",
+			Charset: "utf8mb4", MaxOpenConns: 5, TxChunkRows: 2, DDLSync: true, TargetDatabase: "dstdb",
+		}},
+		Rules: []config.Rule{{
+			Schema: "srcdb", DDLPolicy: "auto",
+			Sinks:          &config.RuleSinks{MySQL: config.RuleSink{Enabled: true}},
+			TargetDatabase: "dstdb",
+			Tables:         []config.TableRule{{Table: "t_ord", OrderByColumn: "id", DoStock: stockPtr(true)}},
+		}},
+	}
+
+	capStderr := func(fn func()) string {
+		old := os.Stderr
+		r, w, _ := os.Pipe()
+		os.Stderr = w
+		done := make(chan string, 1)
+		go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+		fn()
+		_ = w.Close()
+		os.Stderr = old
+		return <-done
+	}
+	runVerify := func(pending map[string]bool) error {
+		sm := schema.NewManager(schema.NewMySQLLoader(srcDB))
+		return verifyTargetTables(ctx, srcDB, sm, rules, spec, msink, pending)
+	}
+
+	// ── 1) 列序失配 fail-fast + stderr 挪列修复建议（含语句本体）。──
+	var verr error
+	stderr := capStderr(func() { verr = runVerify(nil) })
+	if verr == nil || !strings.Contains(verr.Error(), "核对未通过") {
+		t.Fatalf("列序失配应 fail-fast: %v", verr)
+	}
+	if !strings.Contains(stderr, "列序与源不一致") {
+		t.Fatalf("错误明细应含列序失配（行走 stderr）: %s", stderr)
+	}
+	if !strings.Contains(stderr, "列序对齐建议") || !strings.Contains(stderr, "MODIFY COLUMN") {
+		t.Fatalf("应附挪列修复建议语句: %s", stderr)
+	}
+
+	// ── 2) 挂起审批表：差异属预期中间态，降级告警不拒启。──
+	if err := runVerify(map[string]bool{"srcdb.t_ord": true}); err != nil {
+		t.Fatalf("挂起审批表列序差异应降级告警: %v", err)
+	}
+
+	// ── 3) 人工对齐列序后放行（不再有错误与建议）。──
+	if _, err := admin.ExecContext(ctx, "ALTER TABLE dstdb.t_ord MODIFY COLUMN a varchar(16) NOT NULL AFTER id"); err != nil {
+		t.Fatal(err)
+	}
+	stderr2 := capStderr(func() { verr = runVerify(nil) })
+	if verr != nil {
+		t.Fatalf("列序对齐后应放行: %v", verr)
+	}
+	if strings.Contains(stderr2, "列序对齐建议") || strings.Contains(stderr2, "列序与源不一致") {
+		t.Fatalf("对齐后不应再有列序错误/建议: %s", stderr2)
 	}
 }
 

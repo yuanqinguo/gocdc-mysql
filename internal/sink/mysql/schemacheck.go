@@ -12,9 +12,12 @@ import (
 
 // TargetCheckResult 目标表结构核对结果（05 §5.1 / 10 §3 启动检查）。
 // Errors 非空 = fail-fast（拒绝启动）；Warnings 人工关注但不阻塞。
+// OrderMismatch：存在列序失配错误（2026-12-05 列序保真 fail-fast）——调用方
+// （启动核对）据此附对账引擎生成的挪列修复建议，让拒启可直接行动。
 type TargetCheckResult struct {
-	Errors   []string
-	Warnings []string
+	Errors       []string
+	Warnings     []string
+	OrderMismatch bool
 }
 
 // OK 是否可启动。
@@ -66,7 +69,7 @@ func VerifyTargetTable(ctx context.Context, db *sql.DB, targetDB string,
 	}
 
 	// ── 目标表存在性 + 列集 ──
-	cols, err := loadTargetColumns(ctx, db, targetDB, meta.Table)
+	cols, tgtOrdered, err := loadTargetColumns(ctx, db, targetDB, meta.Table)
 	if err != nil {
 		addErr("目标表 %s.%s 核对失败: %v", targetDB, meta.Table, err)
 		return res
@@ -95,6 +98,19 @@ func VerifyTargetTable(ctx context.Context, db *sql.DB, targetDB string,
 		if _, ok := cols[c.Name]; !ok {
 			addErr("目标表 %s.%s 缺少源列 %s（列集须一一对应，05 §5.1.2）", targetDB, meta.Table, c.Name)
 		}
+	}
+
+	// ── 列序核对（2026-12-05 列序保真 fail-fast）──
+	// CDC 数据面按列名寻址（列序不影响写入正确性），但列序属结构保真契约
+	// （08 §2）：源端纯挪列（MODIFY ... AFTER 定义不变）此前目标端无对账
+	// 语句、无检测面，漂移静默存留。启动期比较共同列的相对顺序，不一致
+	// 拒绝启动（2026-12-05 用户决策）。修复路径：目标端执行列序对齐语句
+	// （对账引擎 KindMoveColumn——经 DDL 审批，或按启动核对附带的建议语句
+	// 人工执行）后重启；挂起审批中的表由调用方降级告警（审批后自动对齐）。
+	if srcSeq, tgtSeq := orderSequences(meta.Columns, excluded, tgtOrdered, cols); !strSeqEqual(srcSeq, tgtSeq) {
+		res.OrderMismatch = true
+		addErr("目标表 %s.%s 列序与源不一致：源序 [%s] vs 目标序 [%s]（列序保真 fail-fast；修复=目标端列序对齐后重启，见 08 §2）",
+			targetDB, meta.Table, strings.Join(srcSeq, ","), strings.Join(tgtSeq, ","))
 	}
 
 	// ── 主键/唯一键参与情况 ──
@@ -177,29 +193,70 @@ type targetCol struct {
 	autoInc    bool
 }
 
-func loadTargetColumns(ctx context.Context, db *sql.DB, targetDB, table string) (map[string]targetCol, error) {
+// loadTargetColumns 目标列元数据 map + 按 ORDINAL_POSITION 有序的列名清单
+//（列序核对用，2026-12-05）。
+func loadTargetColumns(ctx context.Context, db *sql.DB, targetDB, table string) (map[string]targetCol, []string, error) {
 	const q = `SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, EXTRA
 	       FROM information_schema.COLUMNS
-	       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`
+	       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+	       ORDER BY ORDINAL_POSITION`
 	rows, err := db.QueryContext(ctx, q, targetDB, table)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	out := map[string]targetCol{}
+	ordered := make([]string, 0, 16)
 	for rows.Next() {
 		var name, nullable string
 		var def, extra sql.NullString
 		if err := rows.Scan(&name, &nullable, &def, &extra); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out[name] = targetCol{
 			notNull:    nullable == "NO",
 			hasDefault: def.Valid,
 			autoInc:    strings.Contains(strings.ToLower(extra.String), "auto_increment"),
 		}
+		ordered = append(ordered, name)
 	}
-	return out, rows.Err()
+	return out, ordered, rows.Err()
+}
+
+// orderSequences 共同列的源/目标相对序（列序核对纯函数，可单测）：
+// src = meta 列序中存在于目标的非 exclude 列；tgt = 目标列序过滤到同一
+// 集合。exclude 列目标可有可无（不写入），不参与列序比较。
+func orderSequences(metaCols []model.Column, excluded map[string]bool,
+	tgtOrdered []string, tgtSet map[string]targetCol) (srcSeq, tgtSeq []string) {
+	inSrc := map[string]bool{}
+	for i := range metaCols {
+		n := metaCols[i].Name
+		if excluded[n] {
+			continue
+		}
+		inSrc[n] = true
+		if _, ok := tgtSet[n]; ok {
+			srcSeq = append(srcSeq, n)
+		}
+	}
+	for _, n := range tgtOrdered {
+		if inSrc[n] {
+			tgtSeq = append(tgtSeq, n)
+		}
+	}
+	return srcSeq, tgtSeq
+}
+
+func strSeqEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // loadTargetUniqueIndexes 返回目标表全部唯一索引（含主键），索引名不参与语义比较。

@@ -38,6 +38,7 @@ const (
 	KindAddColumn      = "add_column"       // 加列（白名单）
 	KindModifySafe     = "modify_safe"      // 列安全属性：扩容/默认值/可空/注释（白名单）
 	KindModifyColumn   = "modify_column"    // 列类型变更/缩容（白名单外）
+	KindMoveColumn     = "move_column"      // 纯挪列：列序向源收敛（白名单外——MODIFY 位置子句需重建表）
 	KindRenameColumn   = "rename_column"    // 列改名：按位置+类型推断（白名单外）
 	KindDropColumn     = "drop_column"      // 删列（白名单外）
 	KindDropAutoInc    = "drop_autoinc"     // 去除自增（主键变更前置，白名单外）
@@ -58,6 +59,10 @@ type ColDef struct {
 	Nullable   bool
 	Default    sql.NullString
 	AutoInc    bool
+	// Generated 生成列（EXTRA 含 GENERATED，VIRTUAL/STORED）——不可生成挪列
+	// 语句：colDefSQL 未捕获生成表达式，MODIFY 会把生成列抹成普通列（数据
+	// 丢失）；列序对齐遇生成列错位时整表放弃挪列（2026-12-05）。
+	Generated bool
 	// OnUpdate ON UPDATE 子句文本（如 CURRENT_TIMESTAMP(3)）——从 EXTRA
 	// 截取；2026-11-16 二轮-2a 修复：此前目标 DDL 不透传该属性，目标表被
 	// 直写时自动更新时间语义分叉。
@@ -132,8 +137,9 @@ type tableDef struct {
 
 // diffDefs 纯函数：源/目标定义 → 全量对账语句（可单测；不触库）。
 //
-// 语句执行序：列改名（CHANGE）→ 加列/删列/类型变更（MODIFY）→ 表注释 →
-// 主键变更（去自增 → DROP PK → ADD PK → 恢复自增，放最后：列操作完成后再动键）。
+// 语句执行序：列改名（CHANGE）→ 加列/删列/类型变更（MODIFY）→ 挪列（列序
+// 收敛，2026-12-05）→ 唯一索引 → 表注释 → 主键变更（去自增 → DROP PK →
+// ADD PK → 恢复自增，放最后：列操作完成后再动键）。
 //
 // 列改名配对启发式：目标独有列 T 与源独有列 S 满足「同 ORDINAL_POSITION 且同
 // DATA_TYPE」→ 推断为改名，生成 CHANGE COLUMN T S（数据保留，CHANGE 同时采纳
@@ -173,6 +179,16 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 		stmts = append(stmts, DDLStmt{SQL: sqlText, Kind: kind, Why: why, Whitelisted: whitelisted})
 	}
 
+	// sim：目标列序随已生成语句逐条执行后的模拟态（挪列对齐的基准，
+	// 2026-12-05 列序收敛闭环）。初始 = 目标列序原样（含将被 DROP 的列，
+	// DROP 生成时移除）；此后每条影响列序的语句同步演进（CHANGE 原位改名 /
+	// ADD 插位 / DROP 移除）。对齐 pass 只追加语句（不改写已生成语句的语义），
+	// 模拟与真实执行严格同序。
+	sim := make([]string, 0, len(tgt.Cols))
+	for _, t := range tgt.Cols {
+		sim = append(sim, t.Name)
+	}
+
 	// ── 列改名配对（同位置 + 同 DATA_TYPE）──
 	srcOnly := map[string]ColDef{} // 源独有（配对剩余的走加列）
 	for _, c := range src.Cols {
@@ -182,7 +198,6 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 	}
 	pairedSrc := map[string]bool{}  // 已配对为改名的源列名
 	pairedTgt := map[string]bool{}  // 已配对为改名的目标列名
-	renamedTo := map[string]string{} // 源旧列名 → 目标新列名（ADD COLUMN 位置子句用）
 	for _, t := range tgt.Cols {    // 目标顺序（ordinal 升序）
 		if _, ok := srcByName[t.Name]; ok {
 			continue
@@ -202,12 +217,18 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 		}
 		pairedSrc[match.Name] = true
 		pairedTgt[t.Name] = true
-		renamedTo[match.Name] = t.Name
 		add(alter("CHANGE COLUMN %s %s", quote(t.Name), colDefSQL(*match)),
 			KindRenameColumn,
 			fmt.Sprintf("列 %s → %s（改名：同位置 %d + 同类型 %s 推断，数据保留）",
 				t.Name, match.Name, t.Ordinal, t.ColumnType),
 			false)
+		// CHANGE 原位改名：sim 同步换名（后续 ADD 锚点 / 挪列按源名寻址）
+		for j := range sim {
+			if sim[j] == t.Name {
+				sim[j] = match.Name
+				break
+			}
+		}
 	}
 
 	// ── 加列 / 删列 / 类型变更 ──
@@ -220,20 +241,33 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 			if pairedSrc[s.Name] {
 				continue // 已按改名处理
 			}
-			// 位置子句（2026-12-01 F-1 列序保真）：目标列序向源收敛——否则
-			// 中间位加列落目标尾部，列序永久漂移（information_schema 对齐
-			// 全靠列名，CDC 数据不受影响，但结构保真与人工对目标直写场景
-			// 受损）。前驱列按「源 ordinal-1 起向左找首个目标存活列」解析：
-			// 同名存活→用它；被改名→用改名后目标名（CHANGE 先执行）；被删→
-			// 继续左移；找不到→FIRST。
+			// 位置子句（2026-12-01 F-1 列序保真，2026-12-05 锚点解析修正）：
+			// 目标列序向源收敛——否则中间位加列落目标尾部，列序永久漂移
+			// （information_schema 对齐全靠列名，CDC 数据不受影响，但结构
+			// 保真与人工对目标直写场景受损）。前驱列按「源 ordinal-1 起向左
+			// 找 sim 中最近存活列」解析——sim 是语句顺序执行到此处时的列名
+			// 视图：被改名列用改名后名（CHANGE 先执行；旧实现取目标旧名，
+			// 执行时已不存在 → 1054）、同批先前加的列直接可用（多列连加
+			// 相对序不再倒挂）、被删列自然跳过；找不到→FIRST。
+			prev := prevSurvivingColSim(src, sim, s.Ordinal)
 			pos := ""
-			if prev := prevSurvivingCol(src, srcByName, tgtByName, renamedTo, s.Ordinal); prev != "" {
+			if prev != "" {
 				pos = " AFTER " + quote(prev)
 			} else if len(tgt.Cols) > 0 {
 				pos = " FIRST"
 			}
 			add(alter("ADD COLUMN %s%s", colDefSQL(s), pos), KindAddColumn,
 				fmt.Sprintf("加列 %s %s%s", s.Name, s.RawType, pos), true)
+			// ADD 插位进 sim（挪列对齐基准）：锚点必在 sim——prevSurvivingCol
+			// 只返回目标存活名/改名后名，两者均已随语句顺序就位
+			switch {
+			case prev != "":
+				sim = insertStrAfter(sim, prev, s.Name)
+			case len(tgt.Cols) > 0:
+				sim = insertStrAt(sim, 0, s.Name)
+			default:
+				sim = append(sim, s.Name) // 防御：空目标列集已被 CREATE 分支处理
+			}
 			continue
 		}
 		if s.RawType != t.RawType || s.ColumnType != t.ColumnType {
@@ -274,6 +308,55 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 		}
 		add(alter("DROP COLUMN %s", quote(t.Name)), KindDropColumn,
 			fmt.Sprintf("删列 %s（源端已不存在）", t.Name), false)
+		// DROP 移出 sim（挪列对齐基准；语句顺序执行同构）
+		for j := range sim {
+			if sim[j] == t.Name {
+				sim = append(sim[:j], sim[j+1:]...)
+				break
+			}
+		}
+	}
+
+	// ── 挪列对齐（2026-12-05 列序收敛闭环）──
+	// sim = 上方语句顺序执行后的目标列序模拟态；期望终态 = 源列序（全部源列
+	// 终将存在于目标：同名列已在、改名/加列语句已生成）。此前**同名列列序
+	// 漂移不生成任何语句**——源端 `MODIFY ... AFTER` 纯挪列（定义不变仅移位，
+	// 工具排列表时的常见形态）在收敛循环判「已一致」照常 ack，列序漂移永久
+	// 静默存留（F-1 位置子句只覆盖加列一个入口）。现按插入排序式对齐补齐
+	// 挪列语句（前缀固定、错位列移至源序位置；锚点取模拟态前驱，语句顺序
+	// 执行锚点必已就位），确定性、单轮收敛。语句挂 KindMoveColumn（白名单
+	// 外）：MODIFY 携带位置子句在 MySQL 需重建表（非 INPLACE），auto 档转
+	// 审批、auto_all/approve 全量执行（2026-12-05 用户决策）。生成列不可挪
+	// （表达式未捕获，MODIFY 会抹掉生成属性 = 数据丢失）：错位集含生成列时
+	// 整表放弃挪列、Summary 明示（启动核对将 fail-fast，须人工挪列）。
+	orderNote := ""
+	want := make([]string, 0, len(src.Cols))
+	srcSorted := make([]ColDef, len(src.Cols))
+	copy(srcSorted, src.Cols)
+	sort.Slice(srcSorted, func(i, j int) bool { return srcSorted[i].Ordinal < srcSorted[j].Ordinal })
+	for _, c := range srcSorted {
+		want = append(want, c.Name)
+	}
+	if moves := columnOrderMoves(sim, want); len(moves) > 0 {
+		pinned := false
+		for _, mv := range moves {
+			if srcByName[mv.col].Generated {
+				pinned = true
+				break
+			}
+		}
+		if pinned {
+			orderNote = "列序漂移未收敛（错位列含生成列，无法自动生成挪列语句——须人工在目标端挪列后重启）"
+		} else {
+			for _, mv := range moves {
+				at := "表首"
+				if mv.after != "" {
+					at = mv.after + " 之后"
+				}
+				add(alter("MODIFY COLUMN %s%s", colDefSQL(srcByName[mv.col]), mv.pos), KindMoveColumn,
+					fmt.Sprintf("挪列 %s 至 %s（源端列序变更，列序保真收敛；MODIFY 位置子句需重建表）", mv.col, at), false)
+			}
+		}
 	}
 
 	// ── 唯一索引（2026-11-10 重启拒启陷阱修复：源端 ADD UNIQUE INDEX 若不参与
@@ -380,6 +463,13 @@ func diffDefs(src, tgt *tableDef, tgtSchema, table string) *DiffResult {
 	} else {
 		res.Summary = "已一致（无差异）"
 	}
+	if orderNote != "" {
+		if len(stmts) == 0 {
+			res.Summary = "结构已一致；" + orderNote
+		} else {
+			res.Summary += "；" + orderNote
+		}
+	}
 	return res
 }
 
@@ -393,31 +483,93 @@ func countWhitelisted(stmts []DDLStmt) int {
 	return n
 }
 
-// prevSurvivingCol 源 ordinal 之前、目标侧仍存活的最近前驱列名（F-1 ADD COLUMN
-// 位置子句）：同名存活优先；被改名用改名后目标名（CHANGE 先于 ADD 执行）；
-// 被删列跳过继续左移；无任何存活前驱返回空（调用方落 FIRST）。
-func prevSurvivingCol(src *tableDef, srcByName, tgtByName map[string]ColDef,
-	renamedTo map[string]string, ordinal int) string {
+// prevSurvivingColSim 源 ordinal 之前、sim（目标列序模拟态：已含同批 CHANGE
+// 改名后名与先前 ADD 插位）中最近的存活前驱列名；无存活前驱返回空（调用方落
+// FIRST）。以 sim 而非目标现状解析——ADD 执行时同批 CHANGE/ADD 已生效，按
+// 目标现状取名会拿到改名前旧名（执行时已不存在 → 1054）或漏掉同批先加的列
+// （多列连加相对序倒挂，须靠挪列语句补救）。sim 中的名字即 ADD 执行时刻的
+// 真实列名（CHANGE 生成时已同步换名）。
+func prevSurvivingColSim(src *tableDef, sim []string, ordinal int) string {
 	for o := ordinal - 1; o >= 1; o-- {
-		var prev *ColDef
 		for i := range src.Cols {
-			if src.Cols[i].Ordinal == o {
-				prev = &src.Cols[i]
-				break
+			if src.Cols[i].Ordinal != o {
+				continue
 			}
+			if indexOfStr(sim, src.Cols[i].Name) >= 0 {
+				return src.Cols[i].Name
+			}
+			break // 该 ordinal 的源列不在 sim（被删/未加）：继续左移
 		}
-		if prev == nil {
-			continue
-		}
-		if _, ok := tgtByName[prev.Name]; ok {
-			return prev.Name
-		}
-		if newName, renamed := renamedTo[prev.Name]; renamed {
-			return newName
-		}
-		// 目标已删该列：继续左移
 	}
 	return ""
+}
+
+// moveDesc 一条挪列（列名 + 位置子句文本 + 前驱锚点名）。
+type moveDesc struct {
+	col   string
+	after string // 前驱锚点列名；空 = FIRST
+	pos   string // " FIRST" / " AFTER `x`"（含前导空格，直接拼接语句尾部）
+}
+
+// columnOrderMoves 插入排序式列序对齐：sim（目标列序模拟态）→ want（源列序）。
+// 从左到右固定已对齐前缀；cur[i] ≠ want[i] 时把 want[i] 移到位置 i。不变式：
+// 被移列在 cur 中的位置恒 > i（前缀已固定且列名唯一），锚点 cur[i-1] 必为
+// 已就位列——语句顺序执行时锚点必存在。纯函数、确定性，至多 len(want)-1
+// 次挪列，单轮收敛（调用方逐条同步演进 sim 即真实执行序）。
+func columnOrderMoves(sim, want []string) []moveDesc {
+	cur := append([]string(nil), sim...)
+	var moves []moveDesc
+	for i := 0; i < len(want) && i < len(cur); i++ {
+		if cur[i] == want[i] {
+			continue
+		}
+		c := want[i]
+		j := indexOfStr(cur, c)
+		if j < 0 {
+			continue // 防御：want 元素恒在 sim（改名/加列语句已保证），不可达
+		}
+		cur = append(cur[:j], cur[j+1:]...)
+		cur = insertStrAt(cur, i, c)
+		mv := moveDesc{col: c}
+		if i == 0 {
+			mv.pos = " FIRST"
+		} else {
+			mv.after = cur[i-1]
+			mv.pos = " AFTER `" + strings.ReplaceAll(mv.after, "`", "``") + "`"
+		}
+		moves = append(moves, mv)
+	}
+	return moves
+}
+
+// insertStrAt 在位置 i 插入 v（越界 i 追加尾部，防御）。
+func insertStrAt(list []string, i int, v string) []string {
+	if i < 0 || i > len(list) {
+		return append(list, v)
+	}
+	list = append(list, "")
+	copy(list[i+1:], list[i:])
+	list[i] = v
+	return list
+}
+
+// insertStrAfter 在锚点 anchor 之后插入 v；锚点不存在则追加尾部（防御：
+// 调用方保证锚点在列表中）。
+func insertStrAfter(list []string, anchor, v string) []string {
+	i := indexOfStr(list, anchor)
+	if i < 0 {
+		return append(list, v)
+	}
+	return insertStrAt(list, i+1, v)
+}
+
+func indexOfStr(list []string, v string) int {
+	for i := range list {
+		if list[i] == v {
+			return i
+		}
+	}
+	return -1
 }
 
 // uniqueSameSet 两端唯一索引签名集合是否一致（顺序无关）。
@@ -488,6 +640,9 @@ func loadTableDef(ctx context.Context, db *sql.DB, schemaName, table string) (*t
 		}
 		c.Nullable = nullable.String == "YES"
 		c.AutoInc = strings.Contains(strings.ToLower(extra.String), "auto_increment")
+		// 生成列（VIRTUAL/STORED GENERATED）：列序对齐的不可挪标记（见
+		// ColDef.Generated 注释）
+		c.Generated = strings.Contains(strings.ToLower(extra.String), "generated")
 		// ON UPDATE 子句（EXTRA 如 "on update CURRENT_TIMESTAMP(3)"，可能带
 		// DEFAULT_GENERATED 前缀）——截取原文供 colDefSQL 透传（二轮-2a）
 		if i := strings.Index(strings.ToLower(extra.String), "on update"); i >= 0 {

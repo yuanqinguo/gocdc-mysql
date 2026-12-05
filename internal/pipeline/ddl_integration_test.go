@@ -629,3 +629,212 @@ CREATE TABLE IF NOT EXISTS dstdb.t_all LIKE srcdb.t_all;`); err != nil {
 		t.Fatal("管线未退出")
 	}
 }
+
+// TestIntegrationDDLColumnOrderConvergence（2026-12-05 列序收敛闭环）：
+// 源端纯挪列（MODIFY ... AFTER，定义不变）此前在目标端零语句、收敛循环判
+// 「已一致」照常 ack——列序漂移永久静默存留。现须：① diff 生成挪列语句
+//（KindMoveColumn，白名单外）；② auto 档转审批（非白名单批次不再静默
+// ack）；③ 启动核对 VerifyTargetTable 对列序失配 fail-fast（OrderMismatch）；
+// ④ approve 后目标列序收敛到源序；⑤ 间隙行/后续行按列名照常正确落位。
+// 场景含带反引号锚点的中位加列（Navicat/DataGrip 风格——对账基于
+// information_schema，对语句形态天然免疫）。
+func TestIntegrationDDLColumnOrderConvergence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	ctr, err := startDDLMysql(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
+	host, _ := ctr.Host(ctx)
+	port, _ := ctr.MappedPort(ctx, "3306")
+	addr := host + ":" + port.Port()
+
+	_, eend, ecleanup, err := startDDLEtcd(t, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ecleanup)
+
+	admin, err := sql.Open("mysql", "root:test@tcp("+addr+")/srcdb?multiStatements=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	waitReady(t, ctx, admin)
+	if _, err := admin.ExecContext(ctx, `
+CREATE DATABASE IF NOT EXISTS dstdb;
+CREATE TABLE IF NOT EXISTS srcdb.t_ord (
+  id bigint NOT NULL PRIMARY KEY,
+  a varchar(16) NOT NULL,
+  b varchar(32) NULL,
+  c varchar(8) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dstdb.t_ord LIKE srcdb.t_ord;`); err != nil {
+		t.Fatal(err)
+	}
+	var file string
+	var pos uint32
+	if file, pos, err = queryMasterStatus(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+
+	srcDB, err := sql.Open("mysql", "root:test@tcp("+addr+")/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcDB.Close()
+
+	doTrue := true
+	rules, err := CompileRules([]config.Rule{{
+		Schema: "srcdb", TargetDatabase: "dstdb", DDLPolicy: "auto",
+		Sinks:  &config.RuleSinks{MySQL: config.RuleSink{Enabled: true}},
+		Tables: []config.TableRule{{Table: "t_ord", OrderByColumn: "id", DoStock: &doTrue}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli, err := etcdx.New(etcdx.Options{Endpoints: eend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	gate := NewDDLGate(etcdx.NewKV(cli), "/gocdc/ord/events/ddl")
+
+	schemaMgr := newDDLSchemaMgr(srcDB)
+	tr := transform.New(transform.Options{Timezone: time.UTC})
+	msink, err := mysqlsink.New(mysqlsink.Options{Addr: addr, User: "root", Password: "test", MaxOpenConns: 4,
+		TargetDB: func(db, table string) string { return "dstdb" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer msink.Close(ctx)
+
+	ddlHooks := &DDLHooks{
+		Gate: gate,
+		DiffTarget: func(ctx context.Context, schema, table string) (*TargetDiff, error) {
+			res, err := mysqlsink.DiffTargetTable(ctx, srcDB, msink.DB(), schema, "dstdb", table)
+			if err != nil {
+				return nil, err
+			}
+			return &TargetDiff{AutoStmts: res.WhitelistedStmts(), AllStmts: res.AllStmts(),
+				Whitelisted: res.Whitelisted, Summary: res.Summary}, nil
+		},
+		ApplyTarget: func(ctx context.Context, stmts []string) error {
+			return mysqlsink.ApplyTargetDDL(ctx, msink.DB(), stmts, 30*time.Second)
+		},
+	}
+
+	pl := New(Options{
+		Source:    newDDLSource(addr),
+		SchemaMgr: schemaMgr, Transformer: tr, Sink: msink, Store: &e2eStore{}, Rules: rules,
+		DDLHooks: ddlHooks,
+		Workers: 2, BatchSize: 5, FlushInterval: 50 * time.Millisecond, SaveInterval: 200 * time.Millisecond,
+		NodeID: "ord-test", DrainTimeout: 10 * time.Second,
+		ExcludeSchemas: []string{"mysql", "sys", "information_schema", "performance_schema"},
+		Log:            zap.NewExample(),
+	})
+	runCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() { runErr <- pl.Run(runCtx, model.Position{Name: file, Pos: pos}, nil) }()
+
+	colOrder := func(schemaName, table string) string {
+		var s string
+		if err := srcDB.QueryRowContext(ctx, `SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION)
+			FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, schemaName, table).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	waitOrderMatch := func(max time.Duration) (string, string) {
+		deadline := time.Now().Add(max)
+		for {
+			s, d := colOrder("srcdb", "t_ord"), colOrder("dstdb", "t_ord")
+			if s == d && s != "" {
+				return s, d
+			}
+			if time.Now().After(deadline) {
+				return s, d
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+
+	// ① 基线行
+	if _, err := srcDB.ExecContext(ctx, "INSERT INTO srcdb.t_ord (id,a,b,c) VALUES (1,'a1','b1','c1'),(2,'a2','b2','c2')"); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(t, ctx, srcDB, "SELECT COUNT(*) FROM dstdb.t_ord", 2, 30*time.Second)
+
+	// ② 带反引号锚点的中位加列（白名单 → 自动同步，F-1 位置子句收敛）
+	if _, err := admin.ExecContext(ctx, "ALTER TABLE srcdb.t_ord ADD COLUMN mid int NULL AFTER `a`"); err != nil {
+		t.Fatal(err)
+	}
+	if s, d := waitOrderMatch(60 * time.Second); s != d {
+		t.Fatalf("中位加列后列序未收敛: src=%s dst=%s", s, d)
+	}
+	waitNoPending(t, ctx, gate, "srcdb", "t_ord", 3*time.Second)
+
+	// ③ 纯挪列（定义不变仅移位）：b(3) 挪到 c 之后——diff 须产出挪列语句
+	//（白名单外）→ auto 转审批（此前此处静默 ack、列序永久漂移）
+	if _, err := admin.ExecContext(ctx, "ALTER TABLE srcdb.t_ord MODIFY COLUMN b varchar(32) NULL AFTER c"); err != nil {
+		t.Fatal(err)
+	}
+	// 间隙行：审批挂起期间源端新写入（按列名落位，列序漂移不影响数据面）
+	if _, err := srcDB.ExecContext(ctx, "INSERT INTO srcdb.t_ord (id,a,mid,b,c) VALUES (3,'a3',3,'b3','c3')"); err != nil {
+		t.Fatal(err)
+	}
+	id := waitPendingDDLShort(t, ctx, gate, "srcdb", "t_ord", 30*time.Second)
+	if id == "" {
+		t.Fatal("纯挪列（白名单外）在 auto 档必须转审批挂起，而非静默 ack")
+	}
+
+	// ④ 启动核对视角：列序失配 fail-fast（真实 MySQL 上的 VerifyTargetTable）。
+	// 用 Refresh 现查源库模拟新进程的懒加载——pause 窗口内 Get 返回陈旧缓存
+	// （pause 出口设计上不刷新结构，approve 收敛循环才刷），陈旧 meta 对目标
+	// 比对恒「一致」，不是启动核对的真实视角
+	meta, err := schemaMgr.Refresh(ctx, "srcdb", "t_ord")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chk := mysqlsink.VerifyTargetTable(ctx, msink.DB(), "dstdb", meta, nil, nil, "")
+	if !chk.OrderMismatch || chk.OK() {
+		t.Fatalf("列序失配须 fail-fast（OrderMismatch）: %+v", chk)
+	}
+
+	// ⑤ approve：全量对账执行挪列语句 → 目标列序收敛到源序
+	if err := gate.Settle(ctx, id, DecisionApprove, "test: approve 挪列对账"); err != nil {
+		t.Fatal(err)
+	}
+	want := colOrder("srcdb", "t_ord") // id,a,mid,c,b
+	if s, d := waitOrderMatch(60 * time.Second); d != want || s != want {
+		t.Fatalf("approve 后列序未收敛到源序: want=%s src=%s dst=%s", want, s, d)
+	}
+
+	// ⑥ 核对复验通过（列序对齐后 VerifyTargetTable 放行）+ 行数据正确
+	meta2, err := schemaMgr.Get(ctx, "srcdb", "t_ord")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk2 := mysqlsink.VerifyTargetTable(ctx, msink.DB(), "dstdb", meta2, nil, nil, ""); !chk2.OK() {
+		t.Fatalf("列序对齐后核对须通过: %+v", chk2.Errors)
+	}
+	if _, err := srcDB.ExecContext(ctx, "INSERT INTO srcdb.t_ord (id,a,mid,b,c) VALUES (4,'a4',4,'b4','c4')"); err != nil {
+		t.Fatal(err)
+	}
+	if !waitCountSoft(t, ctx, srcDB, `SELECT COUNT(*) FROM dstdb.t_ord WHERE
+		(id=3 AND a='a3' AND mid=3 AND b='b3' AND c='c3') OR
+		(id=4 AND a='a4' AND mid=4 AND b='b4' AND c='c4')`, 2, 60*time.Second) {
+		t.Fatal("挪列后行数据按列名落位错误")
+	}
+
+	stop()
+	select {
+	case <-runErr:
+	case <-time.After(20 * time.Second):
+		t.Fatal("管线未退出")
+	}
+}

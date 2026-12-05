@@ -439,3 +439,41 @@ RUNBOOK §5-4 间隙行已知限制，本次生产实证）。**修复=漂移守
   同步重写。验证：Windows 全仓 + WSL -race 五包 + WSL -race 集成（PipelineE2E 真实
   binlog + DDLMultiChangeApprove/DDLPolicies/DDLAutoAll 间隙行）全绿；全量
   rerun_all.sh 六阶段复跑（本条目写入后执行）。
+
+**2026-12-05 目标端列序收敛闭环（未提交）**：外部 RCA 复核（「DDL 位置子句静默退化」）
+按三路代码考古定界——根因 1（解析层锚点带引号匹配失败）与持久化污染环节在本仓
+**不存在**（无 DDL 列子句解析层：结构副本 DDL 后从 information_schema 现查、DDL 持久化
+仅 SQL 文本+决策、列序从不落盘）；根因 2 以另一形态**真实存在**：diffDefs 同名列从不
+比较 Ordinal——源端纯挪列（MODIFY ... AFTER 定义不变）零语句、收敛循环判「已一致」
+照常 ack，列序漂移永久静默存留（F-1 只覆盖加列入口），且启动核对不读 ORDINAL_POSITION
+= 零检测面零收敛语句零巡检。用户三决策（AskUserQuestion）：范围=列序收敛闭环；纯挪列
+不进白名单转审批（MODIFY 位置子句需重建表）；存量漂移启动核对**拒绝启动**。实现：
+- internal/sink/mysql/ddlgen.go：diffDefs 维护目标列序**模拟态** sim（CHANGE 换名/ADD
+  插位/DROP 移除随语句顺序演化）→ 对期望终态（源列序）插入排序式对齐生成
+  MODIFY ... AFTER/FIRST 挪列语句（KindMoveColumn 白名单外；锚点在模拟态解析、
+  单轮收敛确定性；语句只追加不改写既有语句语义=模拟与执行严格同构）；生成列
+  （EXTRA 含 GENERATED）不可挪（表达式未捕获，MODIFY 抹掉生成属性）——错位集含
+  生成列整表放弃挪列、Summary 明示。ColDef.Generated 捕获。
+- **顺带修 F-1 潜伏 bug（锚点解析）**：prevSurvivingCol 改 prevSurvivingColSim——同批
+  前驱改名时旧实现锚改名**前**旧名（CHANGE 先执行，ADD 引用已不存在的列 → 执行时
+  1054，单测只断言文本从未真执行故未炸）；同批多列连加锚旧存活列致相对序倒挂（此前
+  须靠挪列语句补救）。锚点按 ADD 执行时刻的模拟态视图解析，两形态一并根治，
+  renamedTo 死代码删除。
+- internal/sink/mysql/schemacheck.go：VerifyTargetTable 增加列序核对（共同列相对序，
+  exclude 列不参与）→ TargetCheckResult.OrderMismatch；loadTargetColumns 返回有序列名。
+- cmd/gocdc/verify_tables.go：列序失配且非挂起审批表 → 附对账引擎挪列修复建议语句
+  （stderr，人工执行后重启或走审批对账）——fail-fast 可直接行动。
+- 测试：ddlgen_test（决策矩阵纯挪列行 + ColumnOrderConvergence 五形态含语句回放
+  模拟器「顺序执行后列序==源序」不变式 + 生成列放弃 + 锚点修正三用例）+
+  schemacheck_order_test（orderSequences 纯函数七形态）+ 集成三件：pipeline
+  TestIntegrationDDLColumnOrderConvergence（真库：反引号锚点加列自动收敛 → 纯挪列
+  转审批挂起 → VerifyTargetTable 拦截 → approve 列序收敛 → 行按名落位；注意启动核对
+  视角须 schemaMgr.Refresh 现查——pause 窗口 Get 是陈旧缓存属设计）、cmd
+  TestIntegrationVerifyTargetTablesOrderMismatch（拒启/建议语句/pending 降级/修复放行）。
+- 行为变更面：auto 档遇源端纯挪列从「静默 ack」变「转审批挂起」（用户决策）；
+  存量漂移部署升级后首次启动 fail-fast（错误清单附修复建议）。
+- 文档：arch08 五处（白名单表 ADD 行/白名单外清单/「列序收敛闭环」新段/§3 要点/
+  §4 启动核对/§6 速览）、TESTCASES DDL-18/19。
+- 验证：Windows 全仓 build/vet/test 绿 + WSL -race sink/mysql+pipeline 绿 +
+  WSL 集成 DDL 全家（DDLPolicies/MultiChangeApprove/AutoAll/Expired/GateGC/新
+  ColumnOrderConvergence）+ cmd 触库 OrderMismatch 四分支全绿。

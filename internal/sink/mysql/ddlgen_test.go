@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"database/sql"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -103,6 +104,22 @@ func TestDiffDefs_DecisionMatrix(t *testing.T) {
 			tgt: &tableDef{Cols: []ColDef{{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
 				{Name: "memo", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"}}, PK: []string{"id"}},
 			wantKinds:   []string{KindModifyColumn},
+			wantWhite:   []bool{false},
+			whitelisted: false,
+		},
+		{
+			name: "纯挪列（同名列集、列序漂移 → move_column，白名单外）",
+			src: &tableDef{Cols: []ColDef{
+				{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+				{Name: "memo", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
+			}, PK: []string{"id"}},
+			tgt: &tableDef{Cols: []ColDef{
+				{Name: "memo", Ordinal: 1, ColumnType: "varchar", RawType: "varchar(64)"},
+				{Name: "id", Ordinal: 2, ColumnType: "bigint", RawType: "bigint"},
+			}, PK: []string{"id"}},
+			// 源端 MODIFY ... AFTER 纯挪列（定义不变）：此前零语句静默存留，现
+			// 生成列序收敛语句（2026-12-05）；MODIFY 位置子句需重建表 → 白名单外
+			wantKinds:   []string{KindMoveColumn},
 			wantWhite:   []bool{false},
 			whitelisted: false,
 		},
@@ -374,8 +391,10 @@ func TestDiffDefs_AddColumnPosition(t *testing.T) {
 		t.Fatalf("首位加列应带 FIRST: %+v", res2.Stmts)
 	}
 
-	// 前驱被改名（同位同型配对）：after_name(3) 的前驱 user_name(2) 改名 target_user
-	// → AFTER `target_user`（CHANGE 先执行，改名后名在执行时已存在）
+	// 前驱被改名（同位同型配对）：after_name(3) 的前驱 user_name(2) 在目标侧
+	// 名为 target_user → CHANGE 先执行（改名后目标列名为 user_name），ADD 锚点
+	// 须用执行时刻存在的名字（旧实现锚改名前旧名 target_user → 执行时 1054，
+	// 2026-12-05 锚点解析修正）
 	src3 := &tableDef{Cols: []ColDef{
 		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
 		{Name: "user_name", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(64)"},
@@ -389,11 +408,12 @@ func TestDiffDefs_AddColumnPosition(t *testing.T) {
 	if len(res3.Stmts) != 2 {
 		t.Fatalf("应生成 CHANGE+ADD 两条: %+v", res3.Stmts)
 	}
-	if !strings.Contains(res3.Stmts[1].SQL, "AFTER `target_user`") {
-		t.Fatalf("前驱被改名时应 AFTER 改名后目标名: %+v", res3.Stmts[1].SQL)
+	if !strings.Contains(res3.Stmts[1].SQL, "AFTER `user_name`") {
+		t.Fatalf("前驱被改名时应 AFTER 改名后（执行时刻存在）的列名: %+v", res3.Stmts[1].SQL)
 	}
 
-	// 前驱被删：c3(4) 的前驱 c2(3) 已删 → 左移到 c1(2)
+	// 同批多列连加：c3(4) 的前驱 c2(3) 同批先加 → 直接锚 c2（旧实现只看目标
+	// 现状锚 c1，两列相对序倒挂、须靠挪列语句补救，2026-12-05 修正）
 	src4 := &tableDef{Cols: []ColDef{
 		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
 		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
@@ -405,14 +425,217 @@ func TestDiffDefs_AddColumnPosition(t *testing.T) {
 		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
 	}, PK: []string{"id"}}
 	res4 := diffDefs(src4, tgt4, "dstdb", "t1")
+	if len(res4.Stmts) != 2 {
+		t.Fatalf("同批两列连加应各一条 ADD（无挪列补救）: %+v", res4.AllStmts())
+	}
+	if !strings.Contains(res4.Stmts[1].SQL, "AFTER `c2`") {
+		t.Fatalf("同批连加应锚同批先前加的列: %+v", res4.Stmts[1].SQL)
+	}
+
+	// 前驱真被删（源侧 ordinal 有空洞）：c3(4) 的前驱 c2(3) 源端已删（ordinal
+	// 跳号）→ 左移锚到 c1(2)
+	src5 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
+		{Name: "c3", Ordinal: 4, ColumnType: "varchar", RawType: "varchar(8)"},
+	}, PK: []string{"id"}}
+	tgt5 := &tableDef{Cols: []ColDef{
+		{Name: "id", Ordinal: 1, ColumnType: "bigint", RawType: "bigint"},
+		{Name: "c1", Ordinal: 2, ColumnType: "varchar", RawType: "varchar(8)"},
+	}, PK: []string{"id"}}
+	res5 := diffDefs(src5, tgt5, "dstdb", "t1")
 	var addSQL string
-	for _, st := range res4.Stmts {
+	for _, st := range res5.Stmts {
 		if st.Kind == KindAddColumn {
 			addSQL = st.SQL
 		}
 	}
 	if !strings.Contains(addSQL, "AFTER `c1`") {
-		t.Fatalf("前驱被删应左移到最近存活列: %s (all=%+v)", addSQL, res4.Stmts)
+		t.Fatalf("前驱被删应左移到最近存活列: %s (all=%+v)", addSQL, res5.AllStmts())
+	}
+}
+
+// applyOrderStmt 模拟一条本包生成的列级 ALTER 对列序的影响（仅列序语义：
+// ADD 插位 / MODIFY±位置子句移位 / CHANGE 原位改名 / DROP 移除；无位置子句
+// 的 MODIFY 不影响列序）。列序收敛测试用它逐条回放 diffDefs 产物，验证
+// 「语句顺序执行后目标列序 == 源列序」这一核心不变式。
+func applyOrderStmt(sim []string, sqlText string) []string {
+	switch {
+	case strings.Contains(sqlText, "ADD COLUMN "):
+		name, after := posClauseOf(sqlText, "ADD COLUMN ")
+		if after == "\x00first" {
+			return insertStrAt(sim, 0, name)
+		}
+		if after == "" {
+			return append(sim, name)
+		}
+		return insertStrAfter(sim, after, name)
+	case strings.Contains(sqlText, "MODIFY COLUMN "):
+		name, after := posClauseOf(sqlText, "MODIFY COLUMN ")
+		if after == "" {
+			return sim // 无位置子句：原位改定义，列序不变
+		}
+		j := indexOfStr(sim, name)
+		if j < 0 {
+			return sim
+		}
+		sim = append(sim[:j], sim[j+1:]...)
+		if after == "\x00first" {
+			return insertStrAt(sim, 0, name)
+		}
+		return insertStrAfter(sim, after, name)
+	case strings.Contains(sqlText, "CHANGE COLUMN "):
+		re := regexp.MustCompile("CHANGE COLUMN `([^`]+)` `([^`]+)`")
+		m := re.FindStringSubmatch(sqlText)
+		if m == nil {
+			return sim
+		}
+		for i := range sim {
+			if sim[i] == m[1] {
+				sim[i] = m[2]
+				break
+			}
+		}
+		return sim
+	case strings.Contains(sqlText, "DROP COLUMN "):
+		re := regexp.MustCompile("DROP COLUMN `([^`]+)`")
+		m := re.FindStringSubmatch(sqlText)
+		if m == nil {
+			return sim
+		}
+		if j := indexOfStr(sim, m[1]); j >= 0 {
+			sim = append(sim[:j], sim[j+1:]...)
+		}
+		return sim
+	}
+	return sim
+}
+
+// posClauseOf 提取语句尾部的位置子句：返回列名与锚点（"\x00first" = FIRST、
+// "" = 无子句、其余 = AFTER 锚点名）。列名取动词短语后第一个反引号标识符，
+// 锚点取语句尾部 FIRST / AFTER `x`（本包生成器恒置尾）。
+func posClauseOf(sqlText, verb string) (col, after string) {
+	rest := sqlText[strings.Index(sqlText, verb)+len(verb):]
+	if rest[0] == '`' {
+		if end := strings.IndexByte(rest[1:], '`'); end >= 0 {
+			col = rest[1 : 1+end]
+		}
+	}
+	switch {
+	case strings.HasSuffix(sqlText, " FIRST"):
+		return col, "\x00first"
+	case strings.Contains(sqlText, " AFTER `"):
+		tail := sqlText[strings.LastIndex(sqlText, " AFTER `")+len(" AFTER `"):]
+		if end := strings.IndexByte(tail, '`'); end >= 0 {
+			return col, tail[:end]
+		}
+	}
+	return col, ""
+}
+
+// TestDiffDefs_ColumnOrderConvergence 列序收敛闭环（2026-12-05）：同名列纯
+// 列序漂移（源端 MODIFY ... AFTER 定义不变）此前零语句、收敛循环判「已一致」
+// 照常 ack——列序漂移永久静默存留。现生成 KindMoveColumn（白名单外），
+// 语句顺序执行后目标列序必须等于源列序（单轮收敛）。
+func TestDiffDefs_ColumnOrderConvergence(t *testing.T) {
+	col := func(name string, ord int) ColDef {
+		return ColDef{Name: name, Ordinal: ord, ColumnType: "int", RawType: "int"}
+	}
+	cases := []struct {
+		name string
+		src  *tableDef
+		tgt  *tableDef
+	}{
+		{
+			name: "单列错位",
+			src:  &tableDef{Cols: []ColDef{col("a", 1), col("b", 2), col("c", 3)}, PK: []string{"a"}},
+			tgt:  &tableDef{Cols: []ColDef{col("a", 1), col("c", 2), col("b", 3)}, PK: []string{"a"}},
+		},
+		{
+			name: "首位列错位",
+			src:  &tableDef{Cols: []ColDef{col("a", 1), col("b", 2)}, PK: []string{"a"}},
+			tgt:  &tableDef{Cols: []ColDef{col("b", 1), col("a", 2)}, PK: []string{"a"}},
+		},
+		{
+			name: "整体倒序",
+			src:  &tableDef{Cols: []ColDef{col("a", 1), col("b", 2), col("c", 3), col("d", 4)}, PK: []string{"a"}},
+			tgt:  &tableDef{Cols: []ColDef{col("d", 1), col("c", 2), col("b", 3), col("a", 4)}, PK: []string{"a"}},
+		},
+		{
+			name: "挪列+同批加列组合",
+			src:  &tableDef{Cols: []ColDef{col("a", 1), col("b", 2), col("c", 3)}, PK: []string{"a"}},
+			tgt:  &tableDef{Cols: []ColDef{col("c", 1), col("a", 2)}, PK: []string{"a"}},
+		},
+		{
+			name: "挪列+同批删列组合",
+			src:  &tableDef{Cols: []ColDef{col("c", 1), col("a", 2)}, PK: []string{"a"}},
+			tgt:  &tableDef{Cols: []ColDef{col("a", 1), col("b", 2), col("c", 3)}, PK: []string{"a"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := diffDefs(tc.src, tc.tgt, "dstdb", "t1")
+			if res.Whitelisted {
+				t.Fatalf("挪列语句白名单外（auto 转审批），整体须判非白名单: %+v", res)
+			}
+			// 回放全部语句，验证列序收敛到源序
+			sim := make([]string, 0, len(tc.tgt.Cols))
+			for _, c := range tc.tgt.Cols {
+				sim = append(sim, c.Name)
+			}
+			for _, st := range res.Stmts {
+				sim = applyOrderStmt(sim, st.SQL)
+			}
+			want := make([]string, 0, len(tc.src.Cols))
+			for _, c := range tc.src.Cols {
+				want = append(want, c.Name)
+			}
+			if strings.Join(sim, ",") != strings.Join(want, ",") {
+				t.Fatalf("语句顺序执行后列序未收敛到源序:\n  got  %v\n  want %v\n  stmts=%v", sim, want, res.AllStmts())
+			}
+			// 挪列语句必须逐条带 KindMoveColumn + 非白名单 + 非空 Why（审计依赖）
+			for _, st := range res.Stmts {
+				if strings.Contains(st.SQL, "MODIFY COLUMN") &&
+					(strings.HasSuffix(st.SQL, " FIRST") || strings.Contains(st.SQL, " AFTER `")) {
+					if st.Kind != KindMoveColumn || st.Whitelisted || st.Why == "" {
+						t.Fatalf("挪列语句标记错误: %+v", st)
+					}
+				}
+			}
+		})
+	}
+
+	// 列序一致（同列集同序）→ 零语句（回归：不引入噪音语句）
+	srcEq := &tableDef{Cols: []ColDef{col("a", 1), col("b", 2)}, PK: []string{"a"}}
+	tgtEq := &tableDef{Cols: []ColDef{col("a", 1), col("b", 2)}, PK: []string{"a"}}
+	if res := diffDefs(srcEq, tgtEq, "dstdb", "t1"); len(res.Stmts) != 0 || !res.Whitelisted {
+		t.Fatalf("列序一致不得生成语句: %+v", res.Stmts)
+	}
+
+	// 生成列错位 → 放弃挪列（不可 MODIFY：表达式未捕获会抹掉生成属性），
+	// 零语句 + Summary 明示未收敛。错位集须含生成列本身（挪普通列跨过生成列
+	// 不在其列——那不需要动生成列，仍可安全收敛）
+	srcGen := &tableDef{Cols: []ColDef{{Name: "g", Ordinal: 1, ColumnType: "int", RawType: "int", Generated: true}, col("a", 2)}, PK: []string{"a"}}
+	tgtGen := &tableDef{Cols: []ColDef{col("a", 1), {Name: "g", Ordinal: 2, ColumnType: "int", RawType: "int", Generated: true}}, PK: []string{"a"}}
+	resGen := diffDefs(srcGen, tgtGen, "dstdb", "t1")
+	if len(resGen.Stmts) != 0 {
+		t.Fatalf("生成列错位须放弃挪列（零语句）: %+v", resGen.AllStmts())
+	}
+	if !strings.Contains(resGen.Summary, "列序漂移未收敛") {
+		t.Fatalf("Summary 须明示列序未收敛: %s", resGen.Summary)
+	}
+
+	// 类型变更+错位 → 两条语句（MODIFY 改定义 + 挪列；取舍：不合并进一条
+	// 带位置子句的 MODIFY，保持模拟态与执行严格同构）
+	srcMix := &tableDef{Cols: []ColDef{col("a", 1), {Name: "b", Ordinal: 2, ColumnType: "bigint", RawType: "bigint"}}, PK: []string{"a"}}
+	tgtMix := &tableDef{Cols: []ColDef{{Name: "b", Ordinal: 1, ColumnType: "int", RawType: "int"}, col("a", 2)}, PK: []string{"a"}}
+	resMix := diffDefs(srcMix, tgtMix, "dstdb", "t1")
+	var kinds []string
+	for _, st := range resMix.Stmts {
+		kinds = append(kinds, st.Kind)
+	}
+	if len(resMix.Stmts) != 2 || kinds[0] != KindModifyColumn || kinds[1] != KindMoveColumn {
+		t.Fatalf("类型变更+错位应生成 MODIFY+MOVE 两条: %v", resMix.AllStmts())
 	}
 }
 
